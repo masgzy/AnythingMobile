@@ -35,7 +35,6 @@ env:
   # 未来需要多版本矩阵时，把这两个值换成 matrix 变量即可。
   SYS_IMAGE: system-images;android-31;google_apis;x86_64
   AVD_NAME: anything-ci
-  PKG: com.masgzy.anything
 
 jobs:
   emulator-smoke:
@@ -72,32 +71,49 @@ jobs:
           chmod +x engine/build-so.sh
           ./engine/build-so.sh
 
-      # debug 变体：R8 关闭、自动 debug 签名，不需要任何 Secrets；
-      # release 变体（standard universal）：R8 + 正式签名 —— 图标渲染回归
-      # （alpha28：material3 被静默仲裁到 1.5.0-alpha22，release R8 下图标全空白）
-      # 是 release-only 问题，debug 包永远看不出来 —— 冒烟必须装 release 包。
-      - name: 构建 debug APK
+      # 先总是构建 Debug 供对照。主分支额外构建独立 .ci 包，模拟器主烟测使用 .ci 包。
+      - name: 构建 Debug APK
         run: ./gradlew :app:assembleStandardDebug --no-daemon
 
-      - name: 恢复签名证书（Secrets -> keystore.properties）
+      - name: 恢复 CI 专用签名证书
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          CI_KEYSTORE_BASE64: ${{ secrets.CI_KEYSTORE_BASE64 }}
+          CI_KEYSTORE_PASSWORD: ${{ secrets.CI_KEYSTORE_PASSWORD }}
+          CI_KEY_ALIAS: ${{ secrets.CI_KEY_ALIAS }}
+          CI_KEY_PASSWORD: ${{ secrets.CI_KEY_PASSWORD }}
         run: |
+          set +x
+          test -n "$CI_KEYSTORE_BASE64" || { echo "::error::Missing CI signing secrets"; exit 1; }
+          umask 077
           mkdir -p signing
-          echo "$KEYSTORE_BASE64" | base64 --decode > signing/anything-release.jks
+          printf '%s' "$CI_KEYSTORE_BASE64" | base64 --decode > signing/ci-release.p12
+          test -s signing/ci-release.p12
           {
-            echo "storeFile=signing/anything-release.jks"
-            echo "storePassword=$KEYSTORE_PASSWORD"
-            echo "keyAlias=$KEY_ALIAS"
-            echo "keyPassword=$KEY_PASSWORD"
+            echo "storeFile=signing/ci-release.p12"
+            echo "storePassword=$CI_KEYSTORE_PASSWORD"
+            echo "keyAlias=$CI_KEY_ALIAS"
+            echo "keyPassword=$CI_KEY_PASSWORD"
           } > keystore.properties
-          echo "keystore.properties 已生成"
 
-      - name: 构建 standard release universal APK
-        run: ./gradlew :app:assembleStandardRelease --no-daemon
+      - name: 构建主分支 CI APK
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: ./gradlew :app:assembleStandardCi --no-daemon
+
+      - name: 选择模拟器安装包
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo 'PKG=com.masgzy.anything.ci' >> "$GITHUB_ENV"
+            echo 'APK_CHANNEL=ci' >> "$GITHUB_ENV"
+          else
+            echo 'PKG=com.masgzy.anything' >> "$GITHUB_ENV"
+            echo 'APK_CHANNEL=debug' >> "$GITHUB_ENV"
+          fi
+
+      - name: 清理临时 CI 签名文件
+        if: always()
+        run: rm -f signing/ci-release.p12 keystore.properties
+
 
       # ---------- Android 虚拟机 ----------
 
@@ -169,12 +185,11 @@ jobs:
           adb shell appops set "$PKG" MANAGE_EXTERNAL_STORAGE allow || true
           adb shell appops set --uid "$PKG" MANAGE_EXTERNAL_STORAGE allow || true
 
-      - name: 冒烟：安装 release APK 并启动主界面
+      - name: 冒烟：安装 CI / Debug APK 并启动主界面
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          # 装 standard release universal 整包：R8 + 正式签名，与用户侧载同款
-          # （release-only 回归如 alpha28 图标空白只有这个包能暴露）
-          APK=$(ls app/build/outputs/apk/standard/release/*universal*.apk | head -1)
+          # 主分支安装独立 .ci 包（R8 与发布变体同源、CI 专用签名）；PR 使用 Debug 包。
+          APK=$(ls "app/build/outputs/apk/standard/$APK_CHANNEL"/*universal*.apk | head -1)
           echo "安装 $APK"
           adb install -r -t "$APK"
           adb logcat -c
@@ -255,7 +270,7 @@ jobs:
           echo "安装 debug 对照包 $APK_D"
           adb install -r -t "$APK_D"
           adb logcat -c
-          adb shell am start -W -n "$PKG/.MainActivity" > /tmp/am-start-dbg.txt
+          adb shell am start -W -n "com.masgzy.anything/.MainActivity" > /tmp/am-start-dbg.txt
           grep -q "Status: ok" /tmp/am-start-dbg.txt || { echo "debug am start 失败"; exit 1; }
           sleep 10
           adb shell input tap $((W*16/100)) $((H*93/100))

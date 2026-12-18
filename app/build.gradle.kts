@@ -22,8 +22,8 @@ android {
         applicationId = "com.masgzy.anything"
         minSdk = 24
         targetSdk = 36
-        versionCode = 30
-        versionName = "1.0.0-alpha30"
+        versionCode = 31
+        versionName = "1.0.0-alpha31+sig"
         // 仪器化测试跑在 Android 虚拟机上（.github/workflows/emulator.yml）
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // 检查更新总开关：standard 渠道默认开；offline 渠道置 false 且
@@ -84,11 +84,17 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // CI 从 Secrets 解码证书并生成 keystore.properties 后自动签名；
-            // 本地无该文件时退回未签名 release（不影响 debug 开发）。
+            // Release pipeline builds unsigned unless an owner signing file is supplied.
             if (keystoreProps.isNotEmpty()) {
                 signingConfig = signingConfigs.getByName("release")
             }
+        }
+        create("ci") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".ci"
+            versionNameSuffix = "-ci"
+            matchingFallbacks += listOf("release")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

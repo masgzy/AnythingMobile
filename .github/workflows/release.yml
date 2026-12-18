@@ -1,123 +1,147 @@
 name: Release
 
-# 推送 v* 标签时自动构建并发布 prerelease：APK 以单文件附件形式挂载（不打包 zip）。
-# 使用正式签名（Secrets 证书）+ R8 收缩的 release 构建，参数与 ci.yml 保持一致
-#（Rust stable 工具链 / Gradle wrapper 9.7.1），产物统一重命名后上传。
-# mapping.txt（R8 混淆映射）一并上传，用于还原崩溃堆栈。
-
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: 构建并发布 APK
+  build-unsigned:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-
-      - name: 安装 Rust 工具链（stable + Android 目标）
-        uses: dtolnay/rust-toolchain@stable
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-
-      - name: Rust 依赖缓存
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: engine
-
-      - name: Rust 引擎测试（发布前把关：fmt + clippy 严格 + test）
+          components: clippy,rustfmt
+      - name: Rust engine tests
         run: |
           cd engine
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test
-
-      - name: 安装 JDK 17
-        uses: actions/setup-java@v6
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
-
-      # .so 直接输出到 app/src/main/jniLibs/<abi>/（AGP 自动打包进 APK）
-      - name: 构建 Rust 引擎 .so（cargo-ndk 三 ABI + 16KB 对齐校验）
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build Rust libraries
+        run: chmod +x engine/build-so.sh && ./engine/build-so.sh
+      - name: Run release tests
+        run: ./gradlew :app:testStandardReleaseUnitTest --no-daemon
+      - name: Build unsigned Release APKs
+        run: ./gradlew :app:assembleStandardRelease :app:assembleOfflineRelease --no-daemon
+      - name: Rename unsigned APKs to stable public filenames
         run: |
-          chmod +x engine/build-so.sh
-          ./engine/build-so.sh
+          VERSION=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -1)
+          ROOT=app/build/outputs/apk
+          mkdir -p "$ROOT/renamed"
+          for f in "$ROOT"/*/release/*-release-unsigned.apk; do
+            [ -f "$f" ] || continue
+            case "$f" in *arm64-v8a*) ABI=arm64-v8a ;; *armeabi-v7a*) ABI=armeabi-v7a ;; *x86_64*) ABI=x86_64 ;; *) ABI=universal ;; esac
+            case "$f" in *offline*) SUFFIX=_offline ;; *) SUFFIX= ;; esac
+            mv "$f" "$ROOT/renamed/AnythingMobile-$VERSION-$ABI$SUFFIX-unsigned.apk"
+          done
+          test -n "$(ls "$ROOT"/renamed/*-unsigned.apk 2>/dev/null)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-release-apks
+          path: app/build/outputs/apk/renamed/*-unsigned.apk
+          if-no-files-found: error
+      - name: Upload R8 mapping file
+        if: hashFiles('app/build/outputs/mapping/release/mapping.txt') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
 
-      # 自签证书由 repo Secrets 提供（与 ci.yml 同一套），保证各版本
-      # 签名一致：可直接覆盖安装升级，无需先卸载。
-      - name: 恢复签名证书（Secrets -> keystore.properties）
+  sign-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-unsigned
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-release-apks
+          path: unsigned-apks
+      - name: Sign and verify APKs
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          mkdir -p signing
-          echo "$KEYSTORE_BASE64" | base64 --decode > signing/anything-release.jks
-          # 用 echo 逐行生成而非 heredoc：heredoc 会继承 YAML 缩进，
-          # 前导空格会被 java.util.Properties 当作续行处理
-          {
-            echo "storeFile=signing/anything-release.jks"
-            echo "storePassword=$KEYSTORE_PASSWORD"
-            echo "keyAlias=$KEY_ALIAS"
-            echo "keyPassword=$KEY_PASSWORD"
-          } > keystore.properties
-          echo "keystore.properties 已生成，证书指纹："
-          keytool -list -v -keystore signing/anything-release.jks \
-            -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" 2>/dev/null | grep SHA256 || true
+          set +x
+          test -n "$KEYSTORE_BASE64" || { echo "::error::Missing release-signing Environment secrets"; exit 1; }
+          umask 077
+          KEYSTORE="$RUNNER_TEMP/release-signing.keystore"
+          trap 'rm -f "$KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          test -s "$KEYSTORE"
+          STORE_INFO=$(keytool -list -keystore "$KEYSTORE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" 2>&1)
+          STORE_TYPE=$(printf '%s\n' "$STORE_INFO" | sed -n 's/^Keystore type: //p' | head -1)
+          case "$STORE_TYPE" in JKS|PKCS12) ;; *) echo "::error::Unsupported or unreadable keystore type"; exit 1 ;; esac
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          mkdir -p signed-apks
+          count=0
+          while IFS= read -r -d '' APK; do
+            count=$((count + 1))
+            name=$(basename "$APK" | sed 's/-unsigned\.apk$/.apk/')
+            aligned="signed-apks/$name.aligned"
+            signed="signed-apks/$name"
+            "$TOOLS/zipalign" -f -p 4 "$APK" "$aligned"
+            "$TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-type "$STORE_TYPE" --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$signed" "$aligned"
+            rm -f "$aligned"
+            "$TOOLS/zipalign" -c 4 "$signed"
+            "$TOOLS/apksigner" verify --verbose --print-certs "$signed"
+          done < <(find unsigned-apks -type f -name '*.apk' -print0)
+          test "$count" -gt 0 || { echo "::error::No APKs found"; exit 1; }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-release-apks
+          path: signed-apks/*.apk
+          if-no-files-found: error
 
-      # Gradle Wrapper 已随仓库分发，无需现场生成
-      # 双渠道（alpha26）：standard（含检查更新）+ offline（不检查更新、
-      # Manifest 移除 INTERNET 权限）——同一份代码，满足"零网络请求"用户
-      - name: 构建双渠道 R8 签名 APK（standard + offline，各多 ABI + universal）
-        run: |
-          ./gradlew :app:assembleStandardRelease :app:assembleOfflineRelease --no-daemon
-
-      # splits × flavor 全局生效：release 产出 8 个 APK（app-<channel>-<abi>-release.apk），
-      # 重命名规则（用户指定的 _offline 后缀）：
-      #   standard → AnythingMobile-<版本>-<abi>.apk
-      #   offline  → AnythingMobile-<版本>-<abi>_offline.apk
-      - name: 产物清单（统一重命名，offline 包加 _offline 后缀）
-        run: |
-          VERSION=$(sed -n 's/.*versionName = "\(.*\)"/\1/p' app/build.gradle.kts | head -1)
-          # flavor 维度使产物分层：apk/<channel>/release/app-<channel>-<abi>-release.apk
-          ROOT=app/build/outputs/apk
-          mkdir -p "$ROOT/renamed"
-          for f in "$ROOT"/*/release/*-release.apk; do
-            case "$f" in
-              *arm64-v8a*)   ABI=arm64-v8a ;;
-              *armeabi-v7a*) ABI=armeabi-v7a ;;
-              *x86_64*)      ABI=x86_64 ;;
-              *)             ABI=universal ;;
-            esac
-            case "$f" in
-              *offline*) SUFFIX="_offline" ;;
-              *)         SUFFIX="" ;;
-            esac
-            mv "$f" "$ROOT/renamed/AnythingMobile-$VERSION-$ABI$SUFFIX.apk"
-          done
-          ls -lh "$ROOT/renamed"
-          echo "APK_DIR=$ROOT/renamed" >> "$GITHUB_ENV"
-
-      - name: 发布到 GitHub Releases（APK 单文件附件）
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-unsigned, sign-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: signed-release-apks
+          path: signed-apks
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" --title "AnythingMobile $TAG" --generate-notes --prerelease
-          gh release upload "$TAG" "$APK_DIR"/*.apk
-
-      # R8 混淆映射：崩溃堆栈还原用（retrace mapping.txt stacktrace）
-      - name: 上传 mapping.txt（R8 混淆映射）
-        if: hashFiles('app/build/outputs/mapping/release/mapping.txt') != ''
-        uses: actions/upload-artifact@v7
-        with:
-          archive: false
-          path: app/build/outputs/mapping/release/mapping.txt
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          The replacement signing key is used for this release. The previous shared signing key had a risk of exposure; no actual leak is known. Android treats the replacement signature as a different signer, so installation may require uninstalling the previous app first. CorePatch N may bypass signature verification on compatible devices; compatibility depends on the device and Android version: https://github.com/LSPosed/CorePatch/releases.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --title "AnythingMobile $GITHUB_REF_NAME — 签名更新" --notes-file "$RUNNER_TEMP/notes.md" --prerelease signed-apks/*.apk
+      - name: Remove legacy Release APK Actions artifacts
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '.artifacts[] | [.id, .name] | @tsv' > "$RUNNER_TEMP/artifacts.tsv"
+          while IFS=$'\t' read -r artifact_id artifact_name; do
+            case "$artifact_name" in
+              AnythingMobile-*.apk ) gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" ;;
+            esac
+          done < "$RUNNER_TEMP/artifacts.tsv"

@@ -19,6 +19,9 @@
 
 </div>
 
+> [!CAUTION]
+> **签名密钥更换（alpha31+sig 起）**：此前版本使用的共享签名密钥存在泄露风险；目前没有已知的实际泄露事件。Android 不允许不同签名证书的 APK 覆盖安装。升级到本版前，请备份重要文件并卸载旧版，再安装新 APK。若不想卸载，可在兼容设备上尝试 [LSPosed CorePatch N](https://github.com/LSPosed/CorePatch/releases) 的签名校验补丁；需要相应系统支持，项目未保证所有设备都可用。CI 测试包使用独立 `.ci` 包名和 CI 签名，可与正式版并装。
+
 ---
 
 ## 它能做什么
