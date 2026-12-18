@@ -94,7 +94,9 @@ android {
             applicationIdSuffix = ".ci"
             versionNameSuffix = "-ci"
             matchingFallbacks += listOf("release")
-            signingConfig = signingConfigs.getByName("release")
+            // Debug-only Gradle tasks configure the ci build type without a CI keystore.
+            // The main-branch workflow creates keystore.properties before assembleCi.
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
