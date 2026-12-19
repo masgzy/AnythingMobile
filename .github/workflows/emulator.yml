@@ -193,7 +193,7 @@ jobs:
           echo "安装 $APK"
           adb install -r -t "$APK"
           adb logcat -c
-          adb shell am start -W -n "$PKG/.MainActivity" | tee /tmp/am-start.txt
+          adb shell am start -W -n "$PKG/com.masgzy.anything.MainActivity" | tee /tmp/am-start.txt
           grep -q "Status: ok" /tmp/am-start.txt || { echo "am start 启动失败"; exit 1; }
           # 等 Compose 首帧 + 引擎初始化
           sleep 10
