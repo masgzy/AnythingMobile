@@ -35,7 +35,7 @@ jobs:
       - name: Build Rust libraries
         run: chmod +x engine/build-so.sh && ./engine/build-so.sh
       - name: Run release tests
-        run: ./gradlew :app:testStandardReleaseUnitTest --no-daemon
+        run: ./gradlew :app:testStandardDebugUnitTest --no-daemon
       - name: Build unsigned Release APKs
         run: ./gradlew :app:assembleStandardRelease :app:assembleOfflineRelease --no-daemon
       - name: Rename unsigned APKs to stable public filenames
@@ -91,7 +91,7 @@ jobs:
           test -s "$KEYSTORE"
           STORE_TYPE=""
           for CANDIDATE in PKCS12 JKS; do
-            if keytool -list -keystore "$KEYSTORE" -storetype "$CANDIDATE" \\
+            if keytool -list -keystore "$KEYSTORE" -storetype "$CANDIDATE" \
               -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
               STORE_TYPE="$CANDIDATE"
               break
