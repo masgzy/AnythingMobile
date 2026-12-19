@@ -89,9 +89,15 @@ jobs:
           trap 'rm -f "$KEYSTORE"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
           test -s "$KEYSTORE"
-          STORE_INFO=$(keytool -list -keystore "$KEYSTORE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" 2>&1)
-          STORE_TYPE=$(printf '%s\n' "$STORE_INFO" | sed -n 's/^Keystore type: //p' | head -1)
-          case "$STORE_TYPE" in JKS|PKCS12) ;; *) echo "::error::Unsupported or unreadable keystore type"; exit 1 ;; esac
+          STORE_TYPE=""
+          for CANDIDATE in PKCS12 JKS; do
+            if keytool -list -keystore "$KEYSTORE" -storetype "$CANDIDATE" \\
+              -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+              STORE_TYPE="$CANDIDATE"
+              break
+            fi
+          done
+          test -n "$STORE_TYPE" || { echo "::error::Unsupported or unreadable keystore type"; exit 1; }
           TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           mkdir -p signed-apks
           count=0
