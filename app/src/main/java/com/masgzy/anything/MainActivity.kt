@@ -44,12 +44,14 @@ import com.masgzy.anything.log.AppLogger
 import com.masgzy.anything.ui.AppConfirmDialog
 import com.masgzy.anything.ui.DirectoryScreen
 import com.masgzy.anything.ui.FloatingBottomBar
+import com.masgzy.anything.ui.FloatingBottomBarMode
 import com.masgzy.anything.ui.LocalFloatingBarPadding
 import com.masgzy.anything.ui.SearchScreen
 import com.masgzy.anything.ui.SettingsScreen
 import com.masgzy.anything.ui.SyntaxHelpScreen
 import com.masgzy.anything.ui.UpdateSheet
 import com.masgzy.anything.ui.WelcomeScreen
+import com.masgzy.anything.ui.liquid.rememberCompatGlassSource
 import com.masgzy.anything.ui.log.LogScreen
 import com.masgzy.anything.ui.theme.AnythingTheme
 import com.masgzy.anything.ui.theme.uiPalette
@@ -65,7 +67,7 @@ import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
  * （右侧滑入 / 反向滑出），打开时底栏随之下沉隐藏，返回键语义与栈一致；
  * 引导页仅在首启出现，完成后进入搜索 tab。
  *
- * Android 13+ 悬浮底栏经 layerBackdrop 采样页面内容，通过设置在高斯模糊和液态玻璃间切换；
+ * 悬浮底栏只采样页面层，按系统和用户设置选择 AGSL 或兼容渲染；
  * 内容延伸到底栏之下（玻璃取样需要），滚动列表尾部经
  * [LocalFloatingBarPadding] 实测预留（照 NPatch 动态测量方案）。
  *
@@ -193,15 +195,15 @@ private fun MainShell(
         derivedStateOf { pagerState.settledPage }
     }
 
-    val canSampleBackdrop = settings.showPaginator && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-    val glass = settings.liquidGlass && canSampleBackdrop
-    // 普通磨砂与液态玻璃共用取样源，贴底导航和旧系统不录制内容。
+    val mode = FloatingBottomBarMode.resolve(settings, Build.VERSION.SDK_INT)
+    // miuix-blur 的普通磨砂也需要 RuntimeShader，兼容模式不创建其取样源。
     val surface = uiPalette().surface
-    val backdrop = if (canSampleBackdrop) {
+    val backdrop = if (mode.usesAgsl) {
         rememberLayerBackdrop { drawRect(surface); drawContent() }
     } else {
         null
     }
+    val compatSource = if (mode == FloatingBottomBarMode.CompatGlass) rememberCompatGlassSource() else null
 
     // —— 底栏占位实测（NPatch dynamicFloatingBottomBarPadding 同款）——
     val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -228,7 +230,11 @@ private fun MainShell(
             modifier = Modifier
                 .fillMaxSize()
                 .then(
-                    if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier,
+                    when {
+                        compatSource != null -> compatSource.capture(surface)
+                        backdrop != null -> Modifier.layerBackdrop(backdrop)
+                        else -> Modifier
+                    },
                 ),
         ) { page ->
             when (page) {
@@ -303,8 +309,9 @@ private fun MainShell(
                     scope.launch { pagerState.animateScrollToPage(index) }
                 },
                 floating = settings.showPaginator,
-                glass = glass,
+                mode = mode,
                 backdrop = backdrop,
+                compatSource = compatSource,
                 onBarHeight = onBarHeight,
             )
         }

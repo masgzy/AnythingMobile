@@ -2,10 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- miuix-blur（液态玻璃底栏）声明 minSdk 33；本应用 minSdk 24，
-         但玻璃路径已双重门控：设置开关在 <33 禁用 + 代码层 SDK_INT>=TIRAMISU
-         才进入 LiquidGlass/Blur 模式（None 模式仅用纯 Compose API），
-         故安全覆盖合并声明。 -->
+    <!-- miuix-blur 声明 minSdk 33，仅在 API 33+ 的 AGSL 路径使用。
+         API 24–32 的液态玻璃使用独立的 Compose 图层，不调用 miuix-blur。 -->
     <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />
 
     <!-- INTERNET 权限仅用于一项功能：检查更新（GitHub Releases API，alpha24 起）。

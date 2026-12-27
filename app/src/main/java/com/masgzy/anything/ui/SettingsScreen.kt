@@ -77,7 +77,6 @@ import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.PalettePreset
 import com.masgzy.anything.data.RoleColors
 import com.masgzy.anything.data.ScanPhase
-import com.masgzy.anything.data.SearchSort
 import com.masgzy.anything.data.ShizukuAccess
 import com.masgzy.anything.data.ThemeMode
 import com.masgzy.anything.log.AppLogger
@@ -132,7 +131,7 @@ fun SettingsScreen(
         DesignStyle.MATERIAL -> "Material Design 3"
         DesignStyle.MIUIX -> "Miuix · HyperOS 风格"
     }
-    val sortLabel = stringResource(settings.searchSort.labelRes)
+    val sortLabel = settings.searchSort.label()
 
     AppScaffold(
         topBar = { AppTopBar("设置") },
@@ -218,15 +217,23 @@ fun SettingsScreen(
                 SwitchItem(
                     icon = painterResource(R.drawable.ic_lens_blur),
                     title = "液态玻璃底栏",
-                    subtitle = when {
-                        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU -> "需要 Android 13 及以上版本"
-                        !settings.showPaginator -> "请先开启悬浮分页底栏"
-                        else -> "在高斯模糊基础上添加折射和高光；关闭后保留磨砂效果"
-                    },
-                    enabled = settings.showPaginator && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+                    subtitle = if (settings.showPaginator) "模糊底栏后的内容，加入折射和高光" else "请先开启悬浮分页底栏",
+                    enabled = settings.showPaginator,
                     checked = settings.liquidGlass,
                     onCheckedChange = { viewModel.setLiquidGlass(it) },
                 )
+                AnimatedVisibility(visible = settings.showPaginator && settings.liquidGlass) {
+                    val required = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+                    SwitchItem(
+                        icon = painterResource(R.drawable.ic_contrast),
+                        title = "不使用AGSL",
+                        subtitle = if (required) "Android 13 以下已自动使用兼容模式"
+                            else "改用旧版 Android 的兼容渲染，保留模糊、折射和高光",
+                        enabled = !required,
+                        checked = required || settings.disableAgsl,
+                        onCheckedChange = viewModel::setDisableAgsl,
+                    )
+                }
             }
 
             // ---- 索引 ----
@@ -299,7 +306,7 @@ fun SettingsScreen(
             GroupCard {
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_sort_by_alpha),
-                    title = "排序方式",
+                    title = stringResource(R.string.search_sort_title),
                     subtitle = sortLabel,
                     onClick = { showSortDialog = true },
                 )
@@ -515,11 +522,8 @@ fun SettingsScreen(
 
     // ---- 排序方式 ----
     if (showSortDialog) {
-        val options = SearchSort.entries.map { it to stringResource(it.labelRes) }
-        OptionsDialog(
-            title = "排序方式",
-            options = options,
-            selected = settings.searchSort,
+        SearchSortSheet(
+            current = settings.searchSort,
             onSelect = { sort ->
                 viewModel.updateSettings { s -> s.copy(searchSort = sort) }
             },
@@ -738,7 +742,7 @@ private fun PulseDot() {
     )
 }
 
-/** 单选弹窗（主题模式 / 设计风格 / 排序方式共用）：Miuix 风格走 HyperOS 弹层。 */
+/** 单选弹窗（主题模式 / 设计风格等共用）：Miuix 风格走 HyperOS 弹层。 */
 @Composable
 private fun <T> OptionsDialog(
     title: String,

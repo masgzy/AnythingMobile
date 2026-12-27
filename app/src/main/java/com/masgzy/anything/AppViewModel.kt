@@ -162,6 +162,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             setSearchSort(next.searchSort)
             setShowPaginator(next.showPaginator)
             setLiquidGlass(next.liquidGlass)
+            setDisableAgsl(next.disableAgsl)
             setIndexScope(next.indexScope)
             setSearchDirs(next.searchDirs)
             setLogLevel(next.logLevel)
@@ -180,8 +181,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** 设计风格：Material Design 3 / Miuix（HyperOS 风格，alpha28）。 */
     fun setDesignStyle(v: DesignStyle) = updateSettings { s -> s.copy(designStyle = v) }
 
-    /** 液态玻璃底栏（悬浮形态 + Android 13+ 才完整生效）。 */
+    /** 液态玻璃仅用于悬浮底栏。 */
     fun setLiquidGlass(v: Boolean) = updateSettings { s -> s.copy(liquidGlass = v) }
+
+    fun setDisableAgsl(v: Boolean) = updateSettings { it.copy(disableAgsl = v) }
 
     /** 索引/搜索范围：全盘+目录 / 仅目录 / 仅全盘（alpha26 三模式）。 */
     fun setIndexScope(v: IndexScope) = updateSettings { s -> s.copy(indexScope = v) }

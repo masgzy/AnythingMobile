@@ -63,7 +63,7 @@ jobs:
 
       # 与 ci.yml 同款：wrapper jar 校验（审计 V-7）
       - name: Gradle Wrapper 校验
-        uses: gradle/actions/wrapper-validation@v4
+        uses: gradle/actions/wrapper-validation@v6
 
       # .so 直接输出到 app/src/main/jniLibs/<abi>/（AGP 自动打包进 debug APK）
       - name: 构建 Rust 引擎 .so（cargo-ndk 三 ABI + 16KB 对齐校验）

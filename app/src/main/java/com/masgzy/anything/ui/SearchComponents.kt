@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.masgzy.anything.R
 import com.masgzy.anything.data.DesignStyle
+import com.masgzy.anything.data.FileType
 import com.masgzy.anything.data.SearchSort
 import com.masgzy.anything.data.UiHit
 import com.masgzy.anything.ui.theme.LocalUiMode
@@ -70,13 +71,13 @@ import top.yukonga.miuix.kmp.utils.PressFeedbackType
 /** 按扩展名判定文件类别（筛选快捷钮使用）。 */
 enum class FileCategory(val label: String, val iconRes: Int, val exts: Set<String>) {
     ALL("所有", R.drawable.ic_all_inclusive, emptySet()),
-    VIDEO("视频", R.drawable.ic_video_library, setOf("mp4", "avi", "mkv", "mov", "3gp", "flv", "wmv", "webm", "m4v", "ts")),
-    AUDIO("音乐", R.drawable.ic_music_note, setOf("mp3", "flac", "wav", "aac", "ogg", "m4a", "wma", "ape", "mid")),
-    IMAGE("图片", R.drawable.ic_image, setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg")),
-    DOC("文档", R.drawable.ic_edit, setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "wps", "csv", "html", "xml")),
-    WORD("Word", R.drawable.ic_description, setOf("doc", "docx", "wps", "txt", "md", "html")),
-    EXCEL("Excel", R.drawable.ic_table_chart, setOf("xls", "xlsx", "csv")),
-    PPT("PPT", R.drawable.ic_slideshow, setOf("ppt", "pptx")),
+    VIDEO("视频", R.drawable.ic_video_library, FileType.VIDEO.exts),
+    AUDIO("音乐", R.drawable.ic_music_note, FileType.AUDIO.exts),
+    IMAGE("图片", R.drawable.ic_image, FileType.IMAGE.exts),
+    DOC("文档", R.drawable.ic_edit, FileType.DOC.exts + FileType.WORD.exts + FileType.EXCEL.exts + FileType.PPT.exts),
+    WORD("Word", R.drawable.ic_description, FileType.WORD.exts),
+    EXCEL("Excel", R.drawable.ic_table_chart, FileType.EXCEL.exts),
+    PPT("PPT", R.drawable.ic_slideshow, FileType.PPT.exts),
     ARTICLE("文章", R.drawable.ic_article, setOf()),
 }
 

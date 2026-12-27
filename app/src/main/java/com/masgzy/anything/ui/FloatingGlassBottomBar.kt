@@ -3,7 +3,7 @@
 // Copyright (C) 2025-2026 NPatch contributors
 // 原文件：manager/src/main/java/top/nkbe/npatch/ui/component/FloatingGlassBottomBar.kt
 // 本地适配：MiuixTheme.colorScheme.* → MaterialTheme.colorScheme.*（M3 色板），
-// miuix basic Icon/Text → material3 Icon/Text；其余逻辑逐行保持原样。
+// miuix basic Icon/Text → material3 Icon/Text；另有独立的无 AGSL 兼容路径。
 //
 // Ported from WeKit ui/content/FloatingBottomBar.kt; see docs/UI_SOURCES.md.
 // SPDX-License-Identifier: GPL-3.0-only
@@ -17,6 +17,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
@@ -86,6 +87,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import com.masgzy.anything.data.AppSettings
+import com.masgzy.anything.ui.liquid.CompatGlassSource
+import com.masgzy.anything.ui.liquid.glassRim
 import com.masgzy.anything.ui.liquid.InnerShadow
 import com.masgzy.anything.ui.liquid.innerShadow
 import com.masgzy.anything.ui.liquid.lens
@@ -137,13 +141,24 @@ object FloatingBottomBarDefaults {
     )
 }
 
-enum class FloatingBottomBarMode {
-    LiquidGlass,
-    Blur,
-    None
+internal enum class FloatingBottomBarMode(val usesAgsl: Boolean) {
+    LiquidGlass(true),
+    Blur(true),
+    CompatGlass(false),
+    None(false);
+
+    companion object {
+        fun resolve(settings: AppSettings, sdk: Int): FloatingBottomBarMode = when {
+            !settings.showPaginator -> None
+            settings.liquidGlass && (settings.disableAgsl || sdk < Build.VERSION_CODES.TIRAMISU) -> CompatGlass
+            settings.liquidGlass -> LiquidGlass
+            sdk >= Build.VERSION_CODES.TIRAMISU -> Blur
+            else -> None
+        }
+    }
 }
 
-private val iosIndicatorSpecular: Highlight = Highlight(
+private fun indicatorSpecular(): Highlight = Highlight(
     width = 1.dp,
     alpha = 1f,
     style = BloomStroke(
@@ -200,11 +215,12 @@ private fun rememberGravityRotatedHighlight(
 }
 
 @Composable
-fun <T> FloatingBottomBar(
+internal fun <T> FloatingGlassBottomBar(
     items: List<T>,
     selectedIndex: () -> Int,
     onSelected: (index: Int) -> Unit,
     backdrop: Backdrop?,
+    compatSource: CompatGlassSource?,
     modifier: Modifier = Modifier,
     mode: FloatingBottomBarMode = FloatingBottomBarMode.LiquidGlass,
     colors: FloatingBottomBarColors = FloatingBottomBarDefaults.colors(),
@@ -219,14 +235,10 @@ fun <T> FloatingBottomBar(
 
     val isInDark = colors.containerColor.luminance() < 0.5f
     val pillShape = CircleShape
-    // miuix-blur 0.9.4 uses RuntimeShader even for the Gaussian backdrop.
-    val effectiveMode = if (backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-        FloatingBottomBarMode.None
-    } else {
-        mode
-    }
-    val isLiquidGlassMode = effectiveMode == FloatingBottomBarMode.LiquidGlass
-    val isBlurMode = effectiveMode == FloatingBottomBarMode.Blur
+    val canUseAgsl = backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val isLiquidGlassMode = canUseAgsl && mode == FloatingBottomBarMode.LiquidGlass
+    val isBlurMode = canUseAgsl && mode == FloatingBottomBarMode.Blur
+    val compat = compatSource?.takeIf { mode == FloatingBottomBarMode.CompatGlass }
     val isGlassTransparent = isLiquidGlassMode && liquidGlassBlurRadius <= 0.dp
     val containerColor =
         if (isGlassTransparent) Color.Transparent
@@ -433,10 +445,11 @@ fun <T> FloatingBottomBar(
 
     // Resolve tilt in the draw phase instead of recomposing the tab tree on every sensor update.
     val tilt = if (isLiquidGlassMode && dynamicGravityHighlight) rememberDeviceTilt() else null
-    val baseHighlight = if (isLiquidGlassMode) {
+    val iosIndicatorSpecular = if (isLiquidGlassMode) remember { indicatorSpecular() } else null
+    val baseHighlight = if (iosIndicatorSpecular != null) {
         rememberGravityRotatedHighlight(iosIndicatorSpecular, tilt, extraDegrees = -45f)
     } else null
-    val pillHighlight = if (isLiquidGlassMode) {
+    val pillHighlight = if (iosIndicatorSpecular != null) {
         rememberGravityRotatedHighlight(iosIndicatorSpecular, tilt, extraDegrees = 90f)
     } else null
     val combinedBackdrop = if (backdrop != null && tabsBackdrop != null) {
@@ -466,7 +479,9 @@ fun <T> FloatingBottomBar(
                         ),
                     )
                     .then(
-                        if (isLiquidGlassMode && backdrop != null) {
+                        if (compat != null) {
+                            compat.glass(containerColor, isInDark)
+                        } else if (isLiquidGlassMode) {
                             Modifier.drawBackdrop(
                                 backdrop = backdrop,
                                 shape = { pillShape },
@@ -489,7 +504,7 @@ fun <T> FloatingBottomBar(
                                 },
                                 onDrawSurface = { drawRect(containerColor) },
                             )
-                        } else if (isBlurMode && backdrop != null) {
+                        } else if (isBlurMode) {
                             Modifier.drawBackdrop(
                                 backdrop = backdrop,
                                 shape = { pillShape },
@@ -616,8 +631,13 @@ fun <T> FloatingBottomBar(
                         .graphicsLayer {
                             val progressOffset = dampedDragAnimation.value * tabWidthPx
                             translationX = if (isLtr) progressOffset + panelOffset else -progressOffset + panelOffset
+                            if (compat != null) {
+                                scaleX = lerp(1f, 1.10f, dampedDragAnimation.pressProgress)
+                                scaleY = lerp(1f, 1.12f, dampedDragAnimation.pressProgress)
+                            }
                         }
                         .clip(pillShape)
+                        .then(if (compat != null) Modifier.border(1.dp, glassRim(isInDark), pillShape) else Modifier)
                         .background(colors.indicatorColor.copy(alpha = 0.15f), pillShape)
                         .height(56.dp)
                         .width(tabWidthDp),
@@ -641,40 +661,6 @@ fun <T> FloatingBottomBar(
             }
         }
     }
-}
-
-// Compatibility alias for FloatingBottomBar
-@Composable
-fun <T> FloatingGlassBottomBar(
-    items: List<T>,
-    selectedIndex: () -> Int,
-    onSelected: (index: Int) -> Unit,
-    backdrop: Backdrop?,
-    modifier: Modifier = Modifier,
-    mode: FloatingBottomBarMode = FloatingBottomBarMode.LiquidGlass,
-    colors: FloatingBottomBarColors = FloatingBottomBarDefaults.colors(),
-    iconContent: @Composable (item: T, index: Int, previewSelected: Boolean) -> Unit,
-    labelContent: @Composable (item: T, index: Int) -> Unit,
-    onSelectedTabTap: ((index: Int) -> Unit)? = null,
-    onTabLongPress: ((index: Int) -> Boolean)? = null,
-    liquidGlassBlurRadius: Dp = 4.dp,
-    dynamicGravityHighlight: Boolean = true,
-) {
-    FloatingBottomBar(
-        items = items,
-        selectedIndex = selectedIndex,
-        onSelected = onSelected,
-        backdrop = backdrop,
-        modifier = modifier,
-        mode = mode,
-        colors = colors,
-        iconContent = iconContent,
-        labelContent = labelContent,
-        onSelectedTabTap = onSelectedTabTap,
-        onTabLongPress = onTabLongPress,
-        liquidGlassBlurRadius = liquidGlassBlurRadius,
-        dynamicGravityHighlight = dynamicGravityHighlight,
-    )
 }
 
 // Compatibility item components

@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.masgzy.anything.R
 import com.masgzy.anything.data.DesignStyle
+import com.masgzy.anything.ui.liquid.CompatGlassSource
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
 import top.yukonga.miuix.kmp.basic.NavigationBar as MiuixNavigationBar
@@ -59,17 +60,19 @@ val LocalFloatingBarPadding = staticCompositionLocalOf { 88.dp }
  * @param selected 当前选中 tab（0 搜索 / 1 目录 / 2 设置）
  * @param onSelect 切换回调
  * @param floating true=悬浮胶囊（NPatch 底栏）；false=通栏贴底
- * @param glass 液态玻璃；关闭时用普通高斯模糊。
- * @param backdrop 两种悬浮背景共用的页面录制层（API 33+）；缺失或不支持时用实色。
+ * @param mode 当前系统和设置对应的渲染模式。
+ * @param backdrop AGSL 的页面录制层（API 33+）。
+ * @param compatSource 无 AGSL 时独立的页面录制层。
  * @param onBarHeight 实测总占位高度回调（含 inset 与呼吸空隙，供 LocalFloatingBarPadding）
  */
 @Composable
-fun FloatingBottomBar(
+internal fun FloatingBottomBar(
     selected: Int,
     onSelect: (Int) -> Unit,
     floating: Boolean,
-    glass: Boolean,
+    mode: FloatingBottomBarMode,
     backdrop: Backdrop?,
+    compatSource: CompatGlassSource?,
     modifier: Modifier = Modifier,
     onBarHeight: (Dp) -> Unit = {},
 ) {
@@ -96,7 +99,8 @@ fun FloatingBottomBar(
                 selectedIndex = { selected },
                 onSelected = onSelect,
                 backdrop = backdrop,
-                mode = if (glass) FloatingBottomBarMode.LiquidGlass else FloatingBottomBarMode.Blur,
+                mode = mode,
+                compatSource = compatSource,
                 colors = FloatingBottomBarColors(
                     containerColor = p.surfaceContainer,
                     indicatorColor = p.primary,

@@ -29,7 +29,8 @@
 | 功能 | 说明 |
 |------|------|
 | 三页签搜索 | 文件名 / office 文档正文 / 目录名，与原版 Anything 一致 |
-| 底栏导航 | 搜索 / 目录 / 设置三页切换；悬浮胶囊底栏（默认开启，NPatch 同款），液态玻璃质感可开（Android 13+，背景实时模糊 + 折射高光，**Material Design 3 与 Miuix 风格下均可用**） |
+| 结果排序 | 文件名自然顺序、名称长度、修改时间、大小、类型、扩展名、路径可选升降序，也可保留引擎原始顺序 |
+| 底栏导航 | 搜索 / 目录 / 设置三页切换；两种风格都支持拖动悬浮胶囊和液态玻璃。Android 13 以下自动使用兼容渲染，新系统可开启「不使用AGSL」 |
 | 双设计风格 | 设计风格二选一（alpha28，参照 KernelSU）：**Material Design 3**（默认）或 **Miuix · HyperOS 风格**；主色种子/调色板风格/动态取色两套共享，切换即时生效 |
 | 自选搜索目录 | 系统文件夹选择器（SAF / 文件提供器 API）授权任意目录纳入索引；索引范围三模式可选：**全盘+目录** / **仅目录** / **仅全盘**（alpha26） |
 | 文件名秒搜 | 2-gram 倒排索引，边输入边出结果 |
@@ -87,15 +88,7 @@ alpha20 起搜索引擎内核由 Go（bleve + gse，经 gomobile 打包）整体
 每一次代码提交都会自动构建最新版本：
 
 1. 前往 [Actions · Android CI](https://github.com/masgzy/AnythingMobile/actions/workflows/ci.yml)；
-2. 点开最新一次成功的运行，在页面底部 **Artifacts** 区域按需下载：
-
-   | 文件 | 适合谁 |
-   |------|--------|
-   | `AnythingMobile-…-arm64-v8a.apk` | 2016 年后的绝大多数手机（推荐） |
-   | `AnythingMobile-…-armeabi-v7a.apk` | 更早期的 32 位手机 |
-   | `AnythingMobile-…-x86_64.apk` | 模拟器 / ChromeOS 设备 |
-   | `AnythingMobile-…-universal.apk` | 不确定就选它，通吃所有机型（体积稍大） |
-
+2. 点开最新一次成功的运行，在 **Artifacts** 区域选择一个 APK。主分支体验版选 `ci`，调试版选 `debug`；`standard` 为标准版，`offline` 为离线版。架构按上表选择，不确定就选 `universal`；
 3. 允许"安装未知来源应用"后安装。下载得到的就是 APK 本体，无需解压。
 
 ## 三步上手

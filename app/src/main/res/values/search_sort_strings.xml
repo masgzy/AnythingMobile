@@ -1,8 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="search_sort_current">排序：%1$s</string>
-    <string name="search_sort_name_ascending">名称长度升序</string>
-    <string name="search_sort_name_descending">名称长度降序</string>
-    <string name="search_sort_modified_ascending">修改时间升序</string>
-    <string name="search_sort_modified_descending">修改时间降序</string>
+    <string name="search_sort_title">排序方式</string>
+    <string name="search_sort_summary">%1$s · %2$s</string>
+    <string name="search_sort_key">排序依据</string>
+    <string name="search_sort_direction">排序方向</string>
+    <string name="search_sort_natural_name">名称（自然）</string>
+    <string name="search_sort_name_length">名称长度</string>
+    <string name="search_sort_modified">修改时间</string>
+    <string name="search_sort_size">文件大小</string>
+    <string name="search_sort_type">文件类型</string>
+    <string name="search_sort_extension">扩展名</string>
+    <string name="search_sort_path">完整路径</string>
+    <string name="search_sort_original">原始顺序</string>
+    <string name="search_sort_original_hint">保留搜索引擎返回的顺序</string>
+    <string name="search_sort_ascending">升序</string>
+    <string name="search_sort_descending">降序</string>
+    <string name="search_sort_done">完成</string>
 </resources>

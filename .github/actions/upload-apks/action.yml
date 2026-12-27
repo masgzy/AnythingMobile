@@ -1,0 +1,30 @@
+name: Upload variant APKs
+description: Upload each ABI and universal APK under its original filename, without a ZIP wrapper.
+inputs:
+  directory:
+    description: APK output directory for one flavor and build type
+    required: true
+runs:
+  using: composite
+  steps:
+    # archive: false accepts exactly one file per upload.
+    - uses: actions/upload-artifact@v7
+      with:
+        archive: false
+        path: ${{ inputs.directory }}/*arm64-v8a*.apk
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v7
+      with:
+        archive: false
+        path: ${{ inputs.directory }}/*armeabi-v7a*.apk
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v7
+      with:
+        archive: false
+        path: ${{ inputs.directory }}/*x86_64*.apk
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v7
+      with:
+        archive: false
+        path: ${{ inputs.directory }}/*universal*.apk
+        if-no-files-found: error
