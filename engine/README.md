@@ -22,9 +22,9 @@ cargo test --release --locked --test bench_scan -- --ignored --nocapture --test-
 ./build-so.sh dist/
 ```
 
-Android 产物为 `libanything.so`，16 KiB 页对齐。已核对 [alpha31+sig 官方通用 APK](https://github.com/masgzy/AnythingMobile/releases/tag/v1.0.0-alpha31%2Bsig)
-的 SHA-256 与 [GitHub 资产摘要](https://api.github.com/repos/masgzy/AnythingMobile/releases/assets/903977567) 一致，
-未压缩的 arm64-v8a / armeabi-v7a / x86_64 引擎分别为 **7.08 / 5.04 / 7.69 MiB**。
+Android 产物为 `libanything.so`，16 KiB 页对齐。已核对 [alpha32+sig 的 8 个发布 APK](https://github.com/masgzy/AnythingMobile/releases/tag/v1.0.0-alpha32%2Bsig)
+的 SHA-256 与 GitHub 资产摘要一致，签名证书与 alpha31+sig 相同，均通过 `zipalign -c -P 16 4` 和 `apksigner verify`。
+未压缩的 arm64-v8a / armeabi-v7a / x86_64 引擎分别为 **7.11 / 5.06 / 7.71 MiB**。
 完整字节数见[项目首页](../README.md#引擎实测)。后续 `build-so.sh` 以文件长度而非磁盘分配块计量，向 Actions 摘要写入各架构打包前体积。
 
 ## 扫描、快照与内存

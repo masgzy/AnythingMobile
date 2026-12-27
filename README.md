@@ -34,7 +34,7 @@
 
 ## 它能做什么
 
-以下说明对应 **[alpha32+sig](docs/releases/v1.0.0-alpha32+sig.md)**。从旧版升级前，请先阅读上方签名提示。
+以下说明对应 **[alpha32+sig](https://github.com/masgzy/AnythingMobile/releases/tag/v1.0.0-alpha32%2Bsig)**。从旧版升级前，请先阅读上方签名提示。
 
 | 功能 | 说明 |
 |------|------|
@@ -60,17 +60,17 @@
 
 ## 引擎实测
 
-### Android 引擎体积 · alpha31+sig 基线
+### Android 引擎体积 · alpha32+sig
 
-**arm64 独立 APK 为 8.85 MiB，通用 APK 中的 arm64 引擎为 7.08 MiB**。[alpha31+sig 标准版通用 APK](https://github.com/masgzy/AnythingMobile/releases/download/v1.0.0-alpha31%2Bsig/AnythingMobile-1.0.0-alpha31%2Bsig-universal.apk) 整包为 21.64 MiB，包含下列三份未压缩的 `libanything.so`，设备只加载对应架构。
+**arm64 标准版为 [9.62 MiB](https://github.com/masgzy/AnythingMobile/releases/download/v1.0.0-alpha32%2Bsig/AnythingMobile-1.0.0-alpha32%2Bsig-arm64-v8a.apk)，离线版为 [9.61 MiB](https://github.com/masgzy/AnythingMobile/releases/download/v1.0.0-alpha32%2Bsig/AnythingMobile-1.0.0-alpha32%2Bsig-arm64-v8a_offline.apk)，其中引擎为 7.11 MiB**。[标准版通用 APK](https://github.com/masgzy/AnythingMobile/releases/download/v1.0.0-alpha32%2Bsig/AnythingMobile-1.0.0-alpha32%2Bsig-universal.apk) 整包为 22.44 MiB，包含三份未压缩的 `libanything.so`，设备只加载对应架构。
 
-| 架构 | 引擎字节数 | 引擎大小 |
-|---|---:|---:|
-| arm64-v8a | 7,418,744 | 7.08 MiB |
-| armeabi-v7a | 5,287,080 | 5.04 MiB |
-| x86_64 | 8,063,584 | 7.69 MiB |
+| 架构 | alpha31+sig | alpha32+sig | 新版引擎字节数 |
+|---|---:|---:|---:|
+| arm64-v8a | 7.08 MiB | 7.11 MiB | 7,451,480 |
+| armeabi-v7a | 5.04 MiB | 5.06 MiB | 5,301,244 |
+| x86_64 | 7.69 MiB | 7.71 MiB | 8,080,928 |
 
-以上为 alpha31+sig 发布包实测，不是 alpha32+sig 的大小。从 alpha32+sig 起，[Android CI](https://github.com/masgzy/AnythingMobile/actions/workflows/ci.yml) 会在构建摘要中单列每个 ABI 的打包前体积。
+已核对 [8 个发布包](https://github.com/masgzy/AnythingMobile/releases/tag/v1.0.0-alpha32%2Bsig) 的 SHA-256、签名证书、版本号和联网权限；同架构引擎在两渠道及单架构包、通用包中逐字节一致。[Android CI](https://github.com/masgzy/AnythingMobile/actions/workflows/ci.yml) 也会在构建摘要中单列每个 ABI 的打包前体积。
 
 ### alpha32+sig 发布前实测 · 名称检索提速
 

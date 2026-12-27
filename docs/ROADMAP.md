@@ -4,7 +4,8 @@
 
 ## P0 · alpha32 发布后验证
 
-- [ ] 验证 8 个 APK 的版本、签名和离线权限；手动从 alpha31+sig 覆盖升级，确认索引与设置保留，切换离线版后不再有联网权限。
+- [x] [发布构建](https://github.com/masgzy/AnythingMobile/actions/runs/52151768267)、[双渠道 CI](https://github.com/masgzy/AnythingMobile/actions/runs/52151730223)、[API 31 模拟器冒烟与仪器化测试](https://github.com/masgzy/AnythingMobile/actions/runs/52151730201)通过。8 个 APK 的摘要、签名、版本、16 KiB 对齐与离线权限已核实。
+- [ ] 在真机从 alpha31+sig 覆盖升级，确认索引与设置保留，切换离线版后不再有联网权限。
 - [ ] 在 Shizuku 和 Stellar 真机上只用新建的可丢弃测试文件，覆盖取消确认、单删、多选部分失败、临时断连和重开。确认旁边的文件、空目录和其他用户数据不受影响；不支持的设备给出明确提示。
 - [ ] 在 Material Design 3、Miuix、Mochi 上检查旋转屏幕、快速切页、当前页全选、删除末页最后一项和大字体确认框。
 - [ ] 验证物理目录与 SAF 混合搜索、权限被撤回、枚举中关闭 Android/data、取消后再次更新。检查搜索、计数、重开后的快照是否一致。
