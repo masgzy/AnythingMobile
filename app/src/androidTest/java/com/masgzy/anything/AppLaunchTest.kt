@@ -4,6 +4,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.masgzy.anything.data.DesignStyle
+import com.masgzy.anything.data.SettingsRepository
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,9 +26,23 @@ import org.junit.runner.RunWith
 class AppLaunchTest {
 
     @Test
-    fun mainActivity_resumed_withoutCrash() {
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            assertEquals(Lifecycle.State.RESUMED, scenario.state)
+    fun mainActivity_resumed_withoutCrash_inBothStyles() {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        val settings = SettingsRepository(target)
+        val original = settings.load()
+        try {
+            for (style in DesignStyle.entries) {
+                settings.setDesignStyle(style)
+                for (welcomeSeen in listOf(false, true)) {
+                    settings.setWelcomeSeen(welcomeSeen)
+                    ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                        assertEquals("style=$style, welcomeSeen=$welcomeSeen", Lifecycle.State.RESUMED, scenario.state)
+                    }
+                }
+            }
+        } finally {
+            settings.setDesignStyle(original.designStyle)
+            settings.setWelcomeSeen(original.welcomeSeen)
         }
     }
 

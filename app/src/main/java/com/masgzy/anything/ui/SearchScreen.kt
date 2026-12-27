@@ -1,54 +1,30 @@
 package com.masgzy.anything.ui
 
-import com.masgzy.anything.R
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.PrimaryTabRow
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRowDefaults
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -59,40 +35,27 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.masgzy.anything.AppViewModel
 import com.masgzy.anything.StoragePermissions
+import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.ScanPhase
 import com.masgzy.anything.data.UiHit
+import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 
-/**
- * 搜索主界面 —— 布局与交互对齐原版 Anything：
- * 主色 AppBar 内嵌搜索框、"文件名 / office 文档正文 / 目录名"三页签、
- * 底部筛选（默认仅 ∞ 所有与漏斗，点 ∞ 弹出类别钮，文字标签自动显示后超时消失）、
- * 长按多选删除、结果详情面板。
- *
- * 索引更新（对齐原版"融入顶部 UI"的做法）：进入应用自动增量扫描时，
- * 页签行下方推入一条全宽浅黄横幅（原版同款配色）：扫描中显示"更新索引中..."，
- * 完成后短暂显示"索引更新完成"再自动收起。无弹窗、无悬浮胶囊；
- * 横幅在布局流内推挤内容，首次建索引仍为全屏遮罩。
- */
+/** 搜索状态与交互共享；页面控件分别采用 Material 3 与 Miuix。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(
@@ -116,7 +79,7 @@ fun SearchScreen(
     var nameFilter by remember { mutableStateOf(FileCategory.ALL) }
     var officeFilter by remember { mutableStateOf(FileCategory.ALL) }
 
-    // ∞ 弹出状态：点"所有"展开类别钮（还原原版交互）
+    // “所有”负责展开类别，也可一次清除当前筛选。
     var filterExpanded by remember { mutableStateOf(false) }
 
     val inSelectMode = selected.isNotEmpty()
@@ -134,7 +97,7 @@ fun SearchScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // 索引状态横条（原版同款融入式，见文件头注释）：扫描中延迟 600ms 出现
+    // 索引状态横条：扫描中延迟 600ms 出现
     // （增量扫描无变动时一闪而过反而吵），完成后短暂显示再自动收起。
     var stripText by remember { mutableStateOf<String?>(null) }
     var shownSummary by remember { mutableStateOf<Any?>(null) }
@@ -224,29 +187,11 @@ fun SearchScreen(
                         )
                     }
 
-                    PrimaryTabRow(
-                        selectedTabIndex = pagerState.currentPage,
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                        // M3 色彩体系：surface 顶栏 + primary 指示条（alpha19 不再用 primary 大色块顶栏）
-                        indicator = {
-                            TabRowDefaults.SecondaryIndicator(
-                                modifier = Modifier.tabIndicatorOffset(pagerState.currentPage),
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        },
-                    ) {
-                        listOf("文件名", "office 文档正文", "目录名").forEachIndexed { i, title ->
-                            Tab(
-                                selected = pagerState.currentPage == i,
-                                onClick = { scope.launch { pagerState.animateScrollToPage(i) } },
-                                text = { Text(title, maxLines = 1) },
-                            )
-                        }
+                    SearchTabs(pagerState.currentPage) { i ->
+                        scope.launch { pagerState.animateScrollToPage(i) }
                     }
 
-                    // 索引状态横条（原版同款）：布局流内推挤内容，非悬浮层；
-                    // 扫描中附带不确定进度条（alpha19）
+                    // 横条随内容布局，扫描时显示不确定进度。
                     androidx.compose.animation.AnimatedVisibility(
                         visible = stripText != null,
                         enter = fadeIn(tween(180)) + expandVertically(tween(200)),
@@ -258,14 +203,20 @@ fun SearchScreen(
                         )
                     }
 
+                    val hasFilter = pagerState.currentPage != 2 && repoState.phase != ScanPhase.FIRST_BUILD
                     HorizontalPager(state = pagerState, modifier = Modifier.weight(1f)) { page ->
-                        val filter = if (page == 0) nameFilter else officeFilter
+                        val filter = when (page) {
+                            0 -> nameFilter
+                            1 -> officeFilter
+                            else -> FileCategory.ALL
+                        }
                         HitListPage(
                             page = page,
                             hits = repoState.hits,
                             query = repoState.query,
                             sortByName = settings.sortByName,
                             filter = filter,
+                            bottomPadding = if (hasFilter) 0.dp else LocalFloatingBarPadding.current,
                             realTotal = when (page) {
                                 0 -> repoState.totalFiles
                                 1 -> repoState.totalContent
@@ -282,30 +233,24 @@ fun SearchScreen(
                             },
                         )
                     }
-                }
-
-                // 索引状态走 Tab 行下方的原版同款横幅（见 IndexStatusStrip），无悬浮胶囊/Snackbar
-
-                // 底部筛选区（目录名页不显示，还原原版）；
-                // 抬高到悬浮底栏之上（alpha19：实测占位 LocalFloatingBarPadding）
-                if (pagerState.currentPage != 2 && repoState.phase != ScanPhase.FIRST_BUILD) {
-                    FilterPanel(
-                        page = pagerState.currentPage,
-                        current = if (pagerState.currentPage == 0) nameFilter else officeFilter,
-                        expanded = filterExpanded,
-                        onToggleExpand = { filterExpanded = !filterExpanded },
-                        onSelect = { c ->
-                            if (pagerState.currentPage == 0) nameFilter = c else officeFilter = c
-                        },
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = LocalFloatingBarPadding.current),
-                        labelSeconds = settings.filterLabelSeconds,
-                        sortLabel = if (settings.sortByName) "已按名称排序" else "已按时间排序",
-                        onToggleSort = {
-                            viewModel.updateSettings { s -> s.copy(sortByName = !s.sortByName) }
-                        },
-                    )
+                    // 筛选独占布局空间，不再遮挡最后几条搜索结果。
+                    if (hasFilter) {
+                        FilterPanel(
+                            page = pagerState.currentPage,
+                            current = if (pagerState.currentPage == 0) nameFilter else officeFilter,
+                            expanded = filterExpanded,
+                            onToggleExpand = { filterExpanded = !filterExpanded },
+                            onSelect = { c ->
+                                if (pagerState.currentPage == 0) nameFilter = c else officeFilter = c
+                            },
+                            modifier = Modifier.padding(bottom = LocalFloatingBarPadding.current),
+                            labelSeconds = settings.filterLabelSeconds,
+                            sortLabel = if (settings.sortByName) "已按名称排序" else "已按时间排序",
+                            onToggleSort = {
+                                viewModel.updateSettings { s -> s.copy(sortByName = !s.sortByName) }
+                            },
+                        )
+                    }
                 }
 
                 // 首次建索引全屏遮罩（原版 CreateIndexWidget 文案）
@@ -342,21 +287,14 @@ fun SearchScreen(
         )
     }
 
-    // 删除确认（原版文案）
     if (confirmDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text("删除") },
-            text = { Text("确认要删除这 ${selected.size} 项文件吗？") },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.deleteItems(selected.toList())
-                    selected = emptySet()
-                    confirmDelete = false
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDelete = false }) { Text("取消") }
+        SearchDeleteDialog(
+            count = selected.size,
+            onDismiss = { confirmDelete = false },
+            onDelete = {
+                viewModel.deleteItems(selected.toList())
+                selected = emptySet()
+                confirmDelete = false
             },
         )
     }
@@ -373,6 +311,7 @@ private fun HitListPage(
     query: String,
     sortByName: Boolean,
     filter: FileCategory,
+    bottomPadding: Dp,
     /** 该页签的真实命中总数（引擎全量统计，不受返回上限影响）。 */
     realTotal: Long,
     selected: Set<String>,
@@ -383,10 +322,10 @@ private fun HitListPage(
         val filtered = when (page) {
             0 -> hits.filter {
                 it.matched == "name" && !it.isFolder &&
-                    (filter.isAll || categoryOf(it.path) == filter)
+                    matchesCategory(it.path, filter)
             }
             1 -> hits.filter {
-                it.matched == "content" && (filter.isAll || categoryOf(it.path) == filter)
+                it.matched == "content" && matchesCategory(it.path, filter)
             }
             else -> hits.filter { it.isFolder }
         }
@@ -404,18 +343,19 @@ private fun HitListPage(
         visible.isEmpty() -> EmptyHint("未找到匹配结果")
         else -> LazyColumn(
             Modifier.fillMaxSize(),
-            // 悬浮底栏实测占位：滚动到底时最后几条不被遮挡（alpha19）
-            contentPadding = PaddingValues(bottom = LocalFloatingBarPadding.current),
+            contentPadding = PaddingValues(bottom = bottomPadding, top = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(if (LocalUiMode.current == DesignStyle.MIUIX) 8.dp else 0.dp),
         ) {
             item(key = "header-$page") {
+                val displayQuery = if (query.length > 48) query.take(48) + "…" else query
                 val header = when (page) {
-                    0 -> "文件名中包含 \"$query\" 的文件有"
-                    1 -> "正文中包含 \"$query\" 的文档有"
-                    else -> "目录名中包含 \"$query\" 的目录有"
+                    0 -> "文件名匹配「$displayQuery」"
+                    1 -> "正文匹配「$displayQuery」"
+                    else -> "目录名匹配「$displayQuery」"
                 }
                 // 无类别筛选时展示引擎统计的真实命中总数（而非被截断后的返回条数）；
                 // 有筛选时列表只含筛选后的条目，计数与之一致
-                ResultHeader(header, if (filter.isAll) realTotal.toInt() else visible.size)
+                ResultHeader(header, if (filter.isAll) realTotal else visible.size.toLong())
             }
             items(visible, key = { it.path }) { hit ->
                 HitItem(
@@ -427,11 +367,11 @@ private fun HitListPage(
             }
             item(key = "footer-$page") {
                 val truncated = filter.isAll && realTotal > visible.size
-                Text(
+                AppText(
                     if (truncated) "共命中 ${realTotal} 项，仅展示前 ${visible.size} 条，可输入更长关键词缩小范围"
                     else "没有更多了",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = searchCaptionStyle(),
+                    color = uiPalette().onSurfaceVariant,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = 16.dp),
@@ -442,16 +382,7 @@ private fun HitListPage(
     }
 }
 
-/**
- * 底部筛选区（还原原版交互）：
- * 默认只在右下角显示 ∞"所有"（抬高错落）与漏斗排序钮；
- * 点击 ∞ 后类别钮（视频/音乐/图片/文档 或 Excel/PPT/Word）
- * 从左侧滑出，选择后即时过滤结果；再点 ∞ 复位为所有并收回。
- *
- * 文字标签（用户定制交互）：展开后所有钮上方的文字标签自动显示，
- * labelSeconds 秒后自动消失；点击任意类别钮重新显示并重置计时。
- * labelSeconds：0=不自动显示，-1=常驻，>0=自动隐藏秒数（设置页可改）。
- */
+/** 展开类别并即时筛选；标签的 0/常驻/计时行为沿用现有设置。 */
 @Composable
 private fun FilterPanel(
     page: Int,
@@ -469,6 +400,16 @@ private fun FilterPanel(
     } else {
         // 顺序还原原版 office 页：Excel / PPT / Word
         listOf(FileCategory.EXCEL, FileCategory.PPT, FileCategory.WORD)
+    }
+
+    var sortTick by remember { mutableStateOf(0) }
+    var showSortLabel by remember { mutableStateOf(false) }
+    LaunchedEffect(sortTick) {
+        if (sortTick > 0) {
+            showSortLabel = true
+            delay(1400)
+            showSortLabel = false
+        }
     }
 
     // 标签自动显隐：展开即显示（常驻除外）→ 超时消失；labelTick 变化=点击重显+重置计时
@@ -491,297 +432,63 @@ private fun FilterPanel(
         }
     }
 
-    Box(modifier.fillMaxWidth()) {
-        // 类别钮：点"所有"后弹出，滑入/淡入动画；文字标签随 labelsShown 显隐
-        AnimatedVisibility(
-            visible = expanded,
-            enter = fadeIn(tween(220)) +
-                slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 2 },
-            exit = fadeOut(tween(160)) +
-                slideOutHorizontally(tween(200, easing = FastOutSlowInEasing)) { it / 2 },
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 18.dp, bottom = 12.dp),
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                options.forEach { opt ->
-                    FilterButton(
-                        label = opt.label,
-                        icon = painterResource(opt.iconRes),
-                        selected = current == opt,
-                        labelVisible = labelsShown,
-                        onClick = {
-                            // 点击重显标签并重置自动隐藏计时
-                            labelTick++
-                            onSelect(if (current == opt) FileCategory.ALL else opt)
-                        },
-                    )
-                }
-            }
-        }
-
-        // 右侧：∞ 所有（抬高）+ 漏斗排序，还原原版错落布局
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 18.dp, bottom = 20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            FilterButton(
-                label = "所有",
-                icon = painterResource(R.drawable.ic_all_inclusive),
-                selected = current.isAll,
-                size = 56.dp,
-                labelVisible = labelsShown,
-                onClick = {
-                    if (!current.isAll) onSelect(FileCategory.ALL)
-                    onToggleExpand()
-                },
-            )
-            Spacer(Modifier.height(12.dp))
-            FilterButton(
-                icon = painterResource(R.drawable.ic_filter_list),
-                selected = false,
-                size = 44.dp,
-                // 点击后浮现的排序提示气泡（操作确认，固定短时长）
-                label = sortLabel,
-                onClick = onToggleSort,
-            )
-        }
-    }
-}
-
-/**
- * 普通态顶栏（alpha19 Material You 化）：
- * surface 底 + M3 搜索胶囊（surfaceContainerHigh、28dp 圆角）内嵌输入框，
- * 右侧 ？ 教程图标 —— 替代旧版 primary 大色块顶栏（与全页 M3 色板割裂）。
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SearchTopBar(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    onOpenSyntaxHelp: () -> Unit,
-) {
-    val cs = uiPalette()
-    TopAppBar(
-        colors = TopAppBarDefaults.topAppBarColors(
-            containerColor = cs.surface,
-            titleContentColor = cs.onSurface,
-            actionIconContentColor = cs.onSurfaceVariant,
-        ),
-        title = {
-            Surface(
-                shape = RoundedCornerShape(28.dp),
-                color = cs.surfaceContainerHigh,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_search),
-                        null,
-                        Modifier.size(20.dp),
-                        tint = cs.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    BasicTextField(
-                        value = query,
-                        onValueChange = onQueryChange,
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = cs.onSurface,
-                            fontSize = 16.sp,
-                        ),
-                        cursorBrush = SolidColor(cs.primary),
-                        decorationBox = { inner ->
-                            Box {
-                                if (query.isEmpty()) {
-                                    Text(
-                                        "请输入查询关键词",
-                                        color = cs.onSurfaceVariant.copy(alpha = 0.7f),
-                                        fontSize = 16.sp,
-                                    )
-                                }
-                                inner()
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (query.isNotEmpty()) {
-                        IconButton(
-                            onClick = { onQueryChange("") },
-                            modifier = Modifier.size(28.dp),
-                        ) {
-                            Icon(
-                                painterResource(R.drawable.ic_close),
-                                "清空",
-                                Modifier.size(18.dp),
-                                tint = cs.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
+    SearchFilterBar(
+        modifier = modifier,
+        current = current,
+        options = options,
+        expanded = expanded,
+        labelsShown = labelsShown,
+        sortLabel = sortLabel,
+        showSortLabel = showSortLabel,
+        onToggleExpand = {
+            if (!current.isAll) onSelect(FileCategory.ALL)
+            onToggleExpand()
         },
-        actions = {
-            IconButton(onClick = onOpenSyntaxHelp) {
-                Icon(painterResource(R.drawable.ic_help), "搜索语法教程")
-            }
+        onSelect = { option ->
+            labelTick++
+            onSelect(if (current == option) FileCategory.ALL else option)
+        },
+        onToggleSort = {
+            onToggleSort()
+            sortTick++
         },
     )
 }
 
-/** 多选态顶栏："已选择 X 项" + 全选/删除（原版多选文案）。 */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SelectionTopBar(
-    count: Int,
-    onClose: () -> Unit,
-    onSelectAll: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val p = uiPalette()
-    TopAppBar(
-        colors = TopAppBarDefaults.topAppBarColors(
-            containerColor = p.secondaryContainer,
-            titleContentColor = p.onSecondaryContainer,
-            navigationIconContentColor = p.onSecondaryContainer,
-            actionIconContentColor = p.onSecondaryContainer,
-        ),
-        navigationIcon = {
-            IconButton(onClick = onClose) { Icon(painterResource(R.drawable.ic_close), "取消选择") }
-        },
-        title = { Text("已选择 $count 项") },
-        actions = {
-            IconButton(onClick = onSelectAll) { Icon(painterResource(R.drawable.ic_done_all), "全选") }
-            IconButton(onClick = onDelete) { Icon(painterResource(R.drawable.ic_delete), "删除") }
-        },
-    )
-}
-
-/** 降级横幅：引擎不可用时展示。 */
-@Composable
-private fun ErrorBanner(err: String) {
-    val p = uiPalette()
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = p.errorContainer,
-        ),
-    ) {
-        Text(
-            err,
-            color = p.onErrorContainer,
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.padding(12.dp),
-        )
-    }
-}
-
-/** 权限引导卡片。 */
-@Composable
-private fun PermissionCard(onRequest: () -> Unit, onAppDetails: () -> Unit) {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-    ) {
-        Column(Modifier.padding(12.dp)) {
-            Text(
-                "需要\"所有文件访问\"权限才能建立全盘索引",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onRequest) { Text("去授权") }
-                TextButton(onClick = onAppDetails) { Text("打开应用详情") }
-            }
-        }
-    }
-}
-
-/**
- * 索引状态横条（原版同款）：页签行下方的全宽浅黄横幅，融入顶部 UI 布局流，
- * 推挤内容而非悬浮；配色取自原版实测（底 #FFFDE8 / 字 #ECB763 采自原版截图），
- * 深色主题下换深底亮字避免刺眼；扫描中底部附 2dp 不确定进度细条（alpha19）。
- */
-@Composable
-private fun IndexStatusStrip(text: String, scanning: Boolean) {
-    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    Surface(
-        color = if (dark) Color(0xFF32301F) else Color(0xFFFFFDE8),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(42.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (dark) Color(0xFFF2C368) else Color(0xFFE6AC4E),
-                )
-            }
-            if (scanning) {
-                LinearProgressIndicator(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(2.dp),
-                    color = if (dark) Color(0xFFF2C368) else Color(0xFFE6AC4E),
-                    trackColor = Color.Transparent,
-                )
-            }
-        }
-    }
-}
-
-/** 首次建索引全屏遮罩（文案还原原版 CreateIndexWidget；alpha21 起双计数回显）。 */
+/** 首次建索引时拦截点击，完成后恢复正常操作。 */
 @Composable
 private fun FirstBuildOverlay(scanned: Long, parsedDocs: Long) {
     Box(
         Modifier
             .fillMaxSize()
-            .background(uiPalette().surface.copy(alpha = 0.96f)),
+            .background(uiPalette().surface.copy(alpha = 0.96f))
+            .clickable(interactionSource = null, indication = null, onClick = {}),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.padding(32.dp),
         ) {
-            LinearProgressIndicator(
-                Modifier
-                    .fillMaxWidth()
-                    .height(6.dp),
-            )
+            SearchProgress(Modifier.fillMaxWidth(), 6.dp)
             Spacer(Modifier.height(28.dp))
-            Text(
+            AppText(
                 "首次使用，正在为您建立文件索引",
-                style = MaterialTheme.typography.titleMedium,
+                style = searchTitleStyle(),
                 fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(12.dp))
-            Text(
+            AppText(
                 "正在为您建立 office 文档全文索引\n已扫描 $scanned 个文件 · 已解析 $parsedDocs 篇文档",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = searchBodyStyle(),
+                color = uiPalette().onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(20.dp))
-            Text(
+            AppText(
                 "所需时间由您设备上的文档个数决定，该过程可能需要持续数分钟\n仅首次启动需要创建索引，请您耐心等候\n请不要切换程序",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = searchCaptionStyle(),
+                color = uiPalette().onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
         }

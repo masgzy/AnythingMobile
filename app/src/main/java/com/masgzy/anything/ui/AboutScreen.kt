@@ -1,16 +1,11 @@
 package com.masgzy.anything.ui
 
-import com.masgzy.anything.R
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -25,77 +20,86 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.masgzy.anything.BuildConfig
+import com.masgzy.anything.R
+import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.UpdateRepository
+import com.masgzy.anything.ui.theme.LocalUiMode
+import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.Card as MiuixCard
+import top.yukonga.miuix.kmp.basic.HorizontalDivider as MiuixDivider
+import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
+import top.yukonga.miuix.kmp.basic.Text as MiuixText
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-/**
- * 关于内容块 —— 居中圆形 logo + 应用名 + 许可与致敬信息。
- * alpha17 起作为设置页底部的「关于」分区嵌入（原独立路由已移除）。
- * 文案面向用户：只保留 GPL-3.0 许可，不展示实现技术栈。
- */
+private const val LICENSE = "GPL-3.0 开源许可"
+private const val TAGLINE = "search everything on Android"
+private const val CREDITS = "致敬 SincereXIA 的原版 Anything\n本应用为开源重写版本\n文件夹选择器与液态玻璃底栏参考 NPatch（GPL-3.0）"
+
+/** 设置页底部的关于分区。 */
 @Composable
 fun AboutContent(modifier: Modifier = Modifier) {
-    Column(
-        modifier
-            .fillMaxWidth()
-            .padding(vertical = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
+    val uriHandler = LocalUriHandler.current
+    val onOpenRepository = { uriHandler.openUri(UpdateRepository.REPO_URL) }
+    if (LocalUiMode.current == DesignStyle.MIUIX) {
+        AboutMiuix(modifier, onOpenRepository)
+    } else {
+        AboutMaterial(modifier, onOpenRepository)
+    }
+}
+
+@Composable
+private fun AboutMaterial(modifier: Modifier, onOpenRepository: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(96.dp),
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.extraLarge,
+            color = colors.primaryContainer,
+            contentColor = colors.onPrimaryContainer,
         ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Icon(
-                    painterResource(R.drawable.ic_search),
-                    null,
-                    tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(44.dp),
-                )
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(shape = MaterialTheme.shapes.large, color = colors.primary, contentColor = colors.onPrimary) {
+                    Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
+                        Icon(painterResource(R.drawable.ic_search), null, Modifier.size(30.dp))
+                    }
+                }
+                Text("Anything", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
+                Text(TAGLINE, style = MaterialTheme.typography.bodyLarge)
+                Text("v${BuildConfig.VERSION_NAME} · $LICENSE", style = MaterialTheme.typography.labelLarge)
             }
         }
-        Spacer(Modifier.height(20.dp))
-        Text(
-            "Anything",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "search everything on Android",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(16.dp))
-        // GitHub 仓库入口（用户反馈 alpha24）：浏览器打开仓库主页
-        val uriHandler = LocalUriHandler.current
-        FilledTonalButton(
-            onClick = { uriHandler.openUri(UpdateRepository.REPO_URL) },
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Icon(
-                painterResource(R.drawable.ic_open_in_new),
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.size(8.dp))
-            Text("GitHub 仓库")
+        FilledTonalButton(onClick = onOpenRepository) { Text("GitHub 仓库") }
+        Text(CREDITS, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun AboutMiuix(modifier: Modifier, onOpenRepository: () -> Unit) {
+    val colors = MiuixTheme.colorScheme
+    val type = MiuixTheme.textStyles
+    Column(
+        modifier.fillMaxWidth().padding(vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        MiuixCard(cornerRadius = 22.dp) {
+            Box(Modifier.size(72.dp), contentAlignment = Alignment.Center) {
+                MiuixIcon(painterResource(R.drawable.ic_search), null, Modifier.size(40.dp), tint = colors.primary)
+            }
         }
-        Spacer(Modifier.height(28.dp))
-        Text(
-            "v${BuildConfig.VERSION_NAME} · GPL-3.0 开源许可",
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "致敬 SincereXIA 的原版 Anything\n本应用为开源重写版本\n文件夹选择器与液态玻璃底栏参考 NPatch（GPL-3.0）",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-        )
+        MiuixText("Anything", style = type.title2)
+        MiuixText(TAGLINE, style = type.footnote1, color = colors.onSurfaceVariantSummary, textAlign = TextAlign.Center)
+        MiuixCard(modifier = Modifier.fillMaxWidth()) {
+            BasicComponent(title = "版本", summary = "v${BuildConfig.VERSION_NAME} · $LICENSE")
+            MiuixDivider(Modifier.padding(horizontal = 16.dp))
+            BasicComponent(
+                title = "GitHub 仓库",
+                onClick = onOpenRepository,
+                endActions = {
+                    MiuixIcon(painterResource(R.drawable.ic_open_in_new), null, Modifier.size(18.dp))
+                },
+            )
+        }
+        MiuixText(CREDITS, style = type.footnote2, color = colors.onSurfaceVariantSummary, textAlign = TextAlign.Center)
     }
 }

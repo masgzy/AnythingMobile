@@ -1,60 +1,71 @@
 package com.masgzy.anything.ui
 
-import com.masgzy.anything.R
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.LocalIndication
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledIconButton
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Badge
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.masgzy.anything.R
+import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.UiHit
-import com.masgzy.anything.ui.animation.pressScale
+import com.masgzy.anything.ui.theme.LocalUiMode
+import com.masgzy.anything.ui.theme.uiPalette
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlinx.coroutines.delay
+import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.Card as MiuixCard
+import top.yukonga.miuix.kmp.basic.CardDefaults as MiuixCardDefaults
+import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
+import top.yukonga.miuix.kmp.basic.IconButton as MiuixIconButton
+import top.yukonga.miuix.kmp.basic.LinearProgressIndicator as MiuixProgress
+import top.yukonga.miuix.kmp.basic.SmallTitle
+import top.yukonga.miuix.kmp.basic.Text as MiuixText
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
 /** 按扩展名判定文件类别（筛选快捷钮使用）。 */
 enum class FileCategory(val label: String, val iconRes: Int, val exts: Set<String>) {
@@ -71,27 +82,22 @@ enum class FileCategory(val label: String, val iconRes: Int, val exts: Set<Strin
 
 val FileCategory.isAll: Boolean get() = this == FileCategory.ALL
 
-/**
- * 类别判定顺序：先查更具体的 office 子类，再查大类。
- * 顺序错误会让 DOC 的扩展名集合遮蔽 Word/Excel/PPT，
- * 导致 office 页签筛选永远为空（已修复的 bug）。
- */
+internal fun matchesCategory(path: String, category: FileCategory): Boolean =
+    category.isAll || path.substringAfterLast('.', "").lowercase() in category.exts
+
+// Icon selection prefers the narrower Office category; filtering tests extension membership directly.
 private val categoryLookup = listOf(
     FileCategory.WORD, FileCategory.EXCEL, FileCategory.PPT,
     FileCategory.VIDEO, FileCategory.AUDIO, FileCategory.IMAGE, FileCategory.DOC,
 )
 
-fun categoryOf(path: String): FileCategory {
-    val ext = path.substringAfterLast('.', "").lowercase()
-    return categoryLookup.firstOrNull { ext in it.exts } ?: FileCategory.ALL
-}
+fun categoryOf(path: String): FileCategory =
+    categoryLookup.firstOrNull { matchesCategory(path, it) } ?: FileCategory.ALL
 
-/** 结果条目主图标。 */
-/** 结果条目主图标（返回 drawable 资源 ID，调用处在组合内 painterResource）。 */
 fun iconResFor(hit: UiHit): Int = when {
     hit.isFolder -> R.drawable.ic_folder
     hit.matched == "content" -> R.drawable.ic_article
-    else -> when (val c = categoryOf(hit.path)) {
+    else -> when (categoryOf(hit.path)) {
         FileCategory.VIDEO -> R.drawable.ic_video_library
         FileCategory.AUDIO -> R.drawable.ic_music_note
         FileCategory.IMAGE -> R.drawable.ic_image
@@ -102,298 +108,299 @@ fun iconResFor(hit: UiHit): Int = when {
     }
 }
 
-/** 空态提示（居中灰字，还原原版"请在上方搜索栏中输入搜索内容"）。
- *
- * alpha30：预留右下角筛选钮区（∞ 56dp + 漏斗 44dp 错落叠放）——
- * 旧版垂直 120dp 居中时长文案右端会被 ∞ 钮压住（模拟器截图实证），
- * 收窄水平范围 + 下探底部留白，让文案完整落在无遮挡区。
- */
 @Composable
-fun EmptyHint(text: String) {
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .padding(start = 24.dp, end = 88.dp, top = 72.dp, bottom = 176.dp),
-        contentAlignment = Alignment.Center,
+internal fun searchTitleStyle() = if (LocalUiMode.current == DesignStyle.MIUIX) {
+    MiuixTheme.textStyles.title3
+} else MaterialTheme.typography.titleMedium
+
+@Composable
+internal fun searchBodyStyle() = if (LocalUiMode.current == DesignStyle.MIUIX) {
+    MiuixTheme.textStyles.body2
+} else MaterialTheme.typography.bodyMedium
+
+@Composable
+internal fun searchCaptionStyle() = if (LocalUiMode.current == DesignStyle.MIUIX) {
+    MiuixTheme.textStyles.footnote1
+} else MaterialTheme.typography.labelSmall
+
+@Composable
+internal fun EmptyHint(text: String) {
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-        )
+        FileIcon(R.drawable.ic_search, null, Modifier.size(32.dp), uiPalette().onSurfaceVariant)
+        AppText(text, color = uiPalette().onSurfaceVariant, style = searchBodyStyle(), textAlign = TextAlign.Center)
     }
 }
 
-/** 结果区块标题（如：文件名中包含 "xx" 的文件有）。 */
 @Composable
-fun ResultHeader(text: String, count: Int) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.weight(1f),
-        )
-        Surface(
-            shape = RoundedCornerShape(50),
-            color = MaterialTheme.colorScheme.secondaryContainer,
+internal fun ResultHeader(text: String, count: Long) {
+    if (LocalUiMode.current == DesignStyle.MIUIX) {
+        SmallTitle(text = "$text · $count 项")
+    } else {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                "$count 项",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-            )
+            Text(text, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Badge(
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            ) { Text("$count 项") }
         }
     }
 }
 
-/**
- * 单条结果。还原原版交互：点击看详情/打开，长按进入多选。
- */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun HitItem(
-    hit: UiHit,
-    selected: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-) {
-    val bg = if (selected) MaterialTheme.colorScheme.secondaryContainer
-    else MaterialTheme.colorScheme.surface
-    // KSU 管理器同款按压弹性（alpha22）：同一 interactionSource 驱动点击与缩放
-    val interaction = remember { MutableInteractionSource() }
-    Surface(color = bg, modifier = Modifier.fillMaxWidth().pressScale(interaction)) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .combinedClickable(
-                    interactionSource = interaction,
-                    indication = LocalIndication.current,
-                    onClick = onClick,
-                    onLongClick = onLongClick,
-                )
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+internal fun HitItem(hit: UiHit, selected: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
+    val icon = if (selected) R.drawable.ic_done_all else iconResFor(hit)
+    val summary = if (hit.matched == "content" && hit.snippet.isNotBlank()) hit.snippet
+    else hit.path.substringBeforeLast('/', "")
+    val size = if (hit.isFolder) null else formatSize(hit.size)
+    if (LocalUiMode.current == DesignStyle.MIUIX) {
+        val colors = MiuixTheme.colorScheme
+        val secondary = if (selected) colors.onPrimary else colors.onSurfaceVariantSummary
+        val end: (@Composable RowScope.() -> Unit)? = if (size.isNullOrEmpty()) null else {
+            { MiuixText(size, color = secondary, style = MiuixTheme.textStyles.footnote2) }
+        }
+        MiuixCard(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { this.selected = selected },
+            colors = if (selected) MiuixCardDefaults.defaultColors(colors.primary, colors.onPrimary)
+            else MiuixCardDefaults.defaultColors(),
+            pressFeedbackType = PressFeedbackType.Sink,
+            onClick = onClick,
+            onLongPress = onLongClick,
         ) {
-            Icon(
-                painter = painterResource(iconResFor(hit)),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(28.dp),
-            )
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = hit.name,
-                    style = MaterialTheme.typography.bodyLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (hit.matched == "content" && hit.snippet.isNotBlank()) {
-                    Text(
-                        text = hit.snippet,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    Text(
-                        text = hit.path.substringBeforeLast('/', ""),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            if (!hit.isFolder) {
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = formatSize(hit.size),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            BasicComponent(
+                startAction = { MiuixIcon(painterResource(icon), null, Modifier.size(24.dp)) },
+                endActions = end,
+            ) {
+                MiuixText(hit.name, style = MiuixTheme.textStyles.headline1, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                MiuixText(summary, color = secondary, style = MiuixTheme.textStyles.body2, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+    } else {
+        val colors = MaterialTheme.colorScheme
+        val end: (@Composable () -> Unit)? = if (size.isNullOrEmpty()) null else {
+            { Text(size, style = MaterialTheme.typography.labelSmall) }
+        }
+        ListItem(
+            modifier = Modifier.semantics { this.selected = selected }.combinedClickable(onClick = onClick, onLongClick = onLongClick),
+            colors = ListItemDefaults.colors(containerColor = if (selected) colors.secondaryContainer else colors.surface),
+            headlineContent = { Text(hit.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            supportingContent = { Text(summary, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            leadingContent = { Icon(painterResource(icon), null, tint = if (selected) colors.onSecondaryContainer else colors.primary) },
+            trailingContent = end,
+        )
     }
 }
 
-/** 详情底部面板：位置/大小/时间 + 打开/发送/删除。 */
-@OptIn(ExperimentalMaterial3Api::class)
+/** The detail surface uses its design system's own sheet, metadata rows and actions. */
 @Composable
-fun DetailSheet(
-    hit: UiHit,
-    onOpen: () -> Unit,
-    onShare: () -> Unit,
-    onDelete: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+internal fun DetailSheet(hit: UiHit, onOpen: () -> Unit, onShare: () -> Unit, onDelete: () -> Unit, onDismiss: () -> Unit) {
+    val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val location = hit.path.substringBeforeLast('/', "").ifBlank { "/" }
+    val openLabel = if (hit.isFolder) "打开目录" else "打开文件"
+    AppSheet(onDismissRequest = onDismiss) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             Row(
-                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    painterResource(iconResFor(hit)), null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(32.dp),
-                )
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    hit.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis,
-                )
+                FileIcon(iconResFor(hit), null, Modifier.size(32.dp), uiPalette().primary)
+                AppText(hit.name, style = searchTitleStyle(), maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
-            ListItem(headlineContent = { Text("位置：${hit.path.substringBeforeLast('/', "")}") })
-            if (!hit.isFolder) {
-                ListItem(headlineContent = { Text("大小：${formatSize(hit.size)}") })
+            val metadata: @Composable () -> Unit = {
+                DetailValue("位置", location)
+                if (!hit.isFolder) DetailValue("大小", formatSize(hit.size).ifBlank { "0 B" })
+                val time = formatTime(hit.mtime)
+                if (time.isNotBlank()) DetailValue("修改时间", time)
             }
-            ListItem(headlineContent = { Text("时间：${formatTime(hit.mtime)}") })
-            Row(
-                Modifier.fillMaxWidth().padding(8.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-                SheetAction(painterResource(R.drawable.ic_open_in_new), if (hit.isFolder) "打开" else "打开路径", onOpen)
-                if (!hit.isFolder) SheetAction(painterResource(R.drawable.ic_description), "发送", onShare)
-                SheetAction(painterResource(R.drawable.ic_delete), "删除", onDelete)
+            if (miuix) MiuixCard(Modifier.fillMaxWidth()) { metadata() }
+            else {
+                HorizontalDivider()
+                metadata()
             }
-            Spacer(Modifier.height(24.dp))
-        }
-    }
-}
-
-@Composable
-private fun SheetAction(icon: Painter, label: String, onClick: () -> Unit) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        FilledIconButton(onClick = onClick, colors = IconButtonDefaults.filledIconButtonColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-        )) {
-            Icon(icon, null)
-        }
-        Spacer(Modifier.height(4.dp))
-        Text(label, style = MaterialTheme.typography.labelMedium)
-    }
-}
-
-/**
- * 底部筛选圆钮（MD3 Rounded 图标 + 提示文字标签）。
- *
- * 标签显隐两种模式：
- *  - labelVisible = null（自控）：点击后浮现气泡，约 1.4 秒后自动淡出
- *    （用于漏斗排序钮的操作确认）；
- *  - labelVisible = Boolean（父控）：显隐完全由父级控制
- *    （用于类别钮：点"所有"展开后自动显示、超时消失、点击重显，
- *    时长在设置页自定义）。
- *
- * 实现细节：气泡区域用固定高度占位（labelSlot），出现/消失仅做
- * 淡入缩放动画，按钮位置不跳动；label 传 null 时无气泡（也不占位）。
- */
-@Composable
-fun FilterButton(
-    icon: Painter,
-    selected: Boolean,
-    onClick: () -> Unit,
-    label: String? = null,
-    size: Dp = 48.dp,
-    labelVisible: Boolean? = null,
-) {
-    // 自控模式：点击后短暂显示提示气泡，超时自动淡出
-    var selfShow by remember { mutableStateOf(false) }
-    if (labelVisible == null) {
-        LaunchedEffect(selfShow) {
-            if (selfShow) {
-                delay(1400)
-                selfShow = false
-            }
-        }
-    }
-    val showLabel = labelVisible ?: selfShow
-    val containerColor by animateColorAsState(
-        targetValue = if (selected) MaterialTheme.colorScheme.primary
-        else MaterialTheme.colorScheme.surfaceContainerHigh,
-        animationSpec = tween(220),
-        label = "filterContainer",
-    )
-    val contentColor by animateColorAsState(
-        targetValue = if (selected) MaterialTheme.colorScheme.onPrimary
-        else MaterialTheme.colorScheme.primary,
-        animationSpec = tween(220),
-        label = "filterContent",
-    )
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        if (label != null) {
-            // 固定高度占位：气泡显示与否不影响按钮位置
-            Box(
-                modifier = Modifier.height(labelSlotHeight),
-                contentAlignment = Alignment.BottomCenter,
-            ) {
-                // 全限定：此处处于 Column{Box{}} 嵌套中，简名会被
-                // ColumnScope.AnimatedVisibility 扩展抢绑定（K2 编译错误）
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showLabel,
-                    enter = fadeIn(tween(150)) + scaleIn(
-                        initialScale = 0.6f,
-                        animationSpec = tween(150),
-                    ),
-                    exit = fadeOut(tween(250)) + scaleOut(
-                        targetScale = 0.6f,
-                        animationSpec = tween(250),
-                    ),
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shadowElevation = 2.dp,
-                    ) {
-                        Text(
-                            label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
+            if (miuix) {
+                AppButton(onClick = onOpen, modifier = Modifier.fillMaxWidth()) { AppText(openLabel) }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!hit.isFolder) AppTextButton(onClick = onShare, modifier = Modifier.weight(1f)) { AppText("发送") }
+                    AppTextButton(onClick = onDelete, modifier = Modifier.weight(1f)) { AppText("删除", color = uiPalette().error) }
+                }
+            } else {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                    TextButton(onClick = onDelete) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                    if (!hit.isFolder) TextButton(onClick = onShare) { Text("发送") }
+                    FilledTonalButton(onClick = onOpen) { Text(openLabel) }
                 }
             }
-            Spacer(Modifier.height(6.dp))
-        }
-        Box(
-            modifier = Modifier
-                .size(size)
-                .clip(CircleShape)
-                .clickable {
-                    // 父控模式下显隐由父级决定，不触发自显气泡
-                    if (labelVisible == null) selfShow = true
-                    onClick()
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = containerColor,
-                tonalElevation = if (selected) 0.dp else 3.dp,
-                shadowElevation = 3.dp,
-                modifier = Modifier.size(size),
-            ) {}
-            Icon(
-                icon, label ?: "",
-                tint = contentColor,
-                modifier = Modifier.size(size * 22 / 48),
-            )
         }
     }
 }
 
-/** 气泡占位行高度（labelSmall + 上下内边距）。 */
-private val labelSlotHeight = 28.dp
+@Composable
+private fun DetailValue(label: String, value: String) {
+    if (LocalUiMode.current == DesignStyle.MIUIX) {
+        BasicComponent(title = label, summary = value)
+    } else {
+        ListItem(headlineContent = { Text(label) }, supportingContent = { Text(value) })
+    }
+}
+
+@Composable
+internal fun SearchFilterBar(
+    modifier: Modifier,
+    current: FileCategory,
+    options: List<FileCategory>,
+    expanded: Boolean,
+    labelsShown: Boolean,
+    sortLabel: String,
+    showSortLabel: Boolean,
+    onToggleExpand: () -> Unit,
+    onSelect: (FileCategory) -> Unit,
+    onToggleSort: () -> Unit,
+) {
+    val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val content: @Composable ColumnScope.() -> Unit = {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilterControl(FileCategory.ALL, current.isAll, labelsShown, onToggleExpand)
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                if (showSortLabel) AppText(sortLabel, color = uiPalette().onSurfaceVariant, style = searchCaptionStyle())
+            }
+            if (miuix) SearchIconAction(R.drawable.ic_filter_list, sortLabel, onToggleSort)
+            else AssistChip(
+                onClick = onToggleSort,
+                label = { Text("排序") },
+                leadingIcon = { Icon(painterResource(R.drawable.ic_filter_list), null, Modifier.size(18.dp)) },
+            )
+        }
+        AnimatedVisibility(visible = expanded, enter = expandVertically(), exit = shrinkVertically()) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                options.forEach { option -> FilterControl(option, current == option, labelsShown) { onSelect(option) } }
+            }
+        }
+    }
+    if (miuix) {
+        MiuixCard(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp), content = content)
+    } else {
+        Surface(modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 2.dp), content = content)
+        }
+    }
+}
+
+@Composable
+private fun FilterControl(category: FileCategory, selected: Boolean, labelVisible: Boolean, onClick: () -> Unit) {
+    if (LocalUiMode.current == DesignStyle.MIUIX) {
+        val colors = MiuixTheme.colorScheme
+        val container = if (selected) colors.primary else colors.secondaryVariant
+        val foreground = if (selected) colors.onPrimary else colors.onSecondaryVariant
+        MiuixIconButton(
+            onClick = onClick,
+            modifier = Modifier.semantics { this.selected = selected },
+            backgroundColor = container,
+            cornerRadius = 12.dp,
+        ) {
+            Row(
+                Modifier.padding(horizontal = if (labelVisible) 10.dp else 0.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MiuixIcon(painterResource(category.iconRes), if (labelVisible) null else category.label, Modifier.size(20.dp), foreground)
+                if (labelVisible) MiuixText(category.label, color = foreground, style = MiuixTheme.textStyles.footnote1)
+            }
+        }
+    } else {
+        FilterChip(
+            selected = selected,
+            onClick = onClick,
+            label = {
+                if (labelVisible) Text(category.label)
+                else Icon(painterResource(category.iconRes), category.label, Modifier.size(18.dp))
+            },
+            leadingIcon = if (labelVisible) {
+                { Icon(painterResource(category.iconRes), null, Modifier.size(18.dp)) }
+            } else null,
+        )
+    }
+}
+
+@Composable
+private fun FileIcon(icon: Int, label: String?, modifier: Modifier, tint: Color) {
+    if (LocalUiMode.current == DesignStyle.MIUIX) MiuixIcon(painterResource(icon), label, modifier, tint)
+    else Icon(painterResource(icon), label, modifier, tint)
+}
+
+@Composable
+private fun SearchMessageCard(modifier: Modifier, error: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
+    val p = uiPalette()
+    if (LocalUiMode.current == DesignStyle.MIUIX) {
+        MiuixCard(
+            modifier = modifier,
+            insideMargin = PaddingValues(12.dp),
+            colors = if (error) MiuixCardDefaults.defaultColors(p.errorContainer, p.onErrorContainer)
+            else MiuixCardDefaults.defaultColors(),
+            content = content,
+        )
+    } else {
+        Card(
+            modifier = modifier,
+            colors = if (error) CardDefaults.cardColors(p.errorContainer, p.onErrorContainer) else CardDefaults.cardColors(),
+        ) { Column(Modifier.padding(12.dp), content = content) }
+    }
+}
+
+@Composable
+internal fun ErrorBanner(message: String) {
+    SearchMessageCard(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), error = true) {
+        AppText(message, color = uiPalette().onErrorContainer, style = searchBodyStyle())
+    }
+}
+
+@Composable
+internal fun PermissionCard(onRequest: () -> Unit, onAppDetails: () -> Unit) {
+    SearchMessageCard(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+        AppText("需要“所有文件访问”权限才能建立全盘索引", style = searchBodyStyle())
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppButton(onClick = onRequest) { AppText("去授权") }
+            AppTextButton(onClick = onAppDetails) { AppText("打开应用详情") }
+        }
+    }
+}
+
+@Composable
+internal fun IndexStatusStrip(text: String, scanning: Boolean) {
+    SearchMessageCard(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+        AppText(text, style = searchBodyStyle(), fontWeight = FontWeight.Medium)
+        if (scanning) {
+            Spacer(Modifier.height(8.dp))
+            SearchProgress(Modifier.fillMaxWidth(), 4.dp)
+        }
+    }
+}
+
+@Composable
+internal fun SearchProgress(modifier: Modifier, height: Dp) {
+    if (LocalUiMode.current == DesignStyle.MIUIX) MiuixProgress(modifier = modifier, height = height)
+    else LinearProgressIndicator(modifier = modifier.height(height))
+}
 
 fun formatSize(bytes: Long): String = when {
     bytes >= 1 shl 30 -> "%.1f GB".format(bytes / 1073741824f)
@@ -404,5 +411,4 @@ fun formatSize(bytes: Long): String = when {
 }
 
 fun formatTime(ms: Long): String =
-    if (ms <= 0) "" else SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-        .format(Date(ms))
+    if (ms <= 0) "" else SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ms))

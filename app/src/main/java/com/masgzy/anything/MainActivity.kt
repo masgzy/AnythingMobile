@@ -24,10 +24,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -47,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.masgzy.anything.crash.CrashReporter
 import com.masgzy.anything.log.AppLogger
+import com.masgzy.anything.ui.AppConfirmDialog
 import com.masgzy.anything.ui.DirectoryScreen
 import com.masgzy.anything.ui.FloatingBottomBar
 import com.masgzy.anything.ui.LocalFloatingBarPadding
@@ -108,6 +105,10 @@ private fun Root(
     // 组合树形状不同（MiuixTheme 包装层出现/消失），风格切换会重建主题内
     // 的全部 remember 状态 —— 不提升的话切风格会被甩回搜索页
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+    val activityContext = LocalContext.current as? android.app.Activity
+    var pendingCrash by remember {
+        mutableStateOf(activityContext != null && CrashReporter.hasPendingReport(activityContext))
+    }
     AnythingTheme(settings = settings) {
         // 首启引导后进入主壳；设置页「重看引导」可回跳。
         // 引导 ⇄ 主壳为栈式过渡（引导从下方推入，完成时向上收回），
@@ -142,41 +143,26 @@ private fun Root(
                 )
             }
         }
-    }
-    // 上一次崩溃未分享的报告：启动时提示用户分享（崩溃页拉起失败时的兜底入口）
-    val activityContext = LocalContext.current as? android.app.Activity
-    var pendingCrash by remember {
-        mutableStateOf(
-            activityContext != null && CrashReporter.hasPendingReport(activityContext),
-        )
-    }
-    if (pendingCrash && activityContext != null) {
-        AlertDialog(
-            onDismissRequest = { },
-            title = { Text("检测到上次崩溃") },
-            text = {
-                Text(
-                    // 审计 V-5：明示分享内容含设备信息与本应用 logcat 尾部，
-                    // 用户知情后再决定（logcat 只含本应用自己的日志，但知情度先行）
-                    "上次运行发生异常，是否分享崩溃报告帮助修复？" +
-                        "报告包含设备信息、崩溃堆栈与本应用最近的运行日志（logcat 尾部），" +
-                        "仅在你主动分享后才会发出。",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
+        if (pendingCrash && activityContext != null) {
+            AppConfirmDialog(
+                title = "检测到上次崩溃",
+                message = "上次运行发生异常，是否分享崩溃报告帮助修复？" +
+                    "报告包含设备信息、崩溃堆栈与本应用最近的运行日志（logcat 尾部），" +
+                    "仅在你主动分享后才会发出。",
+                confirmLabel = "分享日志",
+                dismissLabel = "忽略",
+                onDismissRequest = {},
+                onConfirm = {
                     CrashReporter.shareReport(activityContext)
                     CrashReporter.clear(activityContext)
                     pendingCrash = false
-                }) { Text("分享日志") }
-            },
-            dismissButton = {
-                TextButton(onClick = {
+                },
+                onDismiss = {
                     CrashReporter.clear(activityContext)
                     pendingCrash = false
-                }) { Text("忽略") }
-            },
-        )
+                },
+            )
+        }
     }
 }
 

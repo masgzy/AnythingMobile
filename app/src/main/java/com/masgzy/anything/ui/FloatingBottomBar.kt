@@ -1,52 +1,41 @@
 package com.masgzy.anything.ui
 
 import com.masgzy.anything.R
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.vectorResource
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import com.masgzy.anything.data.DesignStyle
+import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
+import top.yukonga.miuix.kmp.basic.NavigationBar as MiuixNavigationBar
+import top.yukonga.miuix.kmp.basic.NavigationBarItem as MiuixNavigationBarItem
 import top.yukonga.miuix.kmp.blur.Backdrop
 
 /**
  * 分页底栏（搜索 / 目录 / 设置三页切换）。
  *
- *  - 悬浮形态（showPaginator，默认开）：NPatch FloatingGlassBottomBar ——
- *    悬浮胶囊 + 指示器拖拽动效；液态玻璃开关（Android 13+）启用
- *    LiquidGlass 模式（vibrancy + blur + lens 折射，miuix-blur），
- *    关闭时为 None 模式（纯色悬浮胶囊 + 滑动指示器）；
- *    两种设计风格下均可用，胶囊配色随 uiPalette 取当前风格色板；
- *  - 标准形态：通栏贴底（自绘；配色同样随设计风格切换）。
+ * 常规导航（浮动或贴底）用对应设计体系的原生控件。
+ * 只有显式启用液态玻璃时才采用 NPatch 风格的可拖拽胶囊。
  *
  * 悬浮时页面内容延伸到底栏之下（玻璃取样需要），各页滚动列表
  * 用 [FLOATING_BAR_CONTENT_PADDING] 预留尾部空隙。
@@ -96,7 +85,7 @@ fun FloatingBottomBar(
     // 底栏配色随设计风格：MD3 = material-kolor 色板；Miuix = HyperOS 色板
     val p = uiPalette()
 
-    if (floating) {
+    if (floating && glass && backdrop != null) {
         Box(
             modifier
                 .fillMaxWidth()
@@ -116,11 +105,7 @@ fun FloatingBottomBar(
                 selectedIndex = { selected },
                 onSelected = onSelect,
                 backdrop = backdrop,
-                mode = if (glass && backdrop != null) {
-                    FloatingBottomBarMode.LiquidGlass
-                } else {
-                    FloatingBottomBarMode.None
-                },
+                mode = FloatingBottomBarMode.LiquidGlass,
                 colors = FloatingBottomBarColors(
                     containerColor = p.surfaceContainer,
                     indicatorColor = p.primary,
@@ -143,78 +128,38 @@ fun FloatingBottomBar(
             )
         }
     } else {
-        // —— 通栏贴底（自绘；M3 / Miuix 两风格同构，仅色源不同）——
-        Surface(
-            modifier = modifier
-                .fillMaxWidth()
-                .onSizeChanged {
-                    onBarHeight(with(density) { it.height.toDp() } + 8.dp)
-                },
-            color = p.surfaceContainer,
-            contentColor = p.onSurface,
-            tonalElevation = 0.dp,
-        ) {
-            Column {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    BOTTOM_BAR_ITEMS.forEachIndexed { i, item ->
-                        StandardBarEntry(
-                            item = item,
-                            selected = i == selected,
-                            onClick = { onSelect(i) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+        val miuix = LocalUiMode.current == DesignStyle.MIUIX
+        val shape = RoundedCornerShape(if (miuix) 22.dp else 28.dp)
+        val barModifier = modifier.fillMaxWidth().onSizeChanged {
+            onBarHeight(with(density) { it.height.toDp() } + 8.dp)
+        }.then(
+            if (floating) Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp + navInset)
+                .shadow(6.dp, shape).clip(shape) else Modifier,
+        )
+        if (miuix) {
+            MiuixNavigationBar(
+                modifier = barModifier,
+                showDivider = !floating,
+                defaultWindowInsetsPadding = !floating,
+            ) {
+                BOTTOM_BAR_ITEMS.forEachIndexed { i, item ->
+                    MiuixNavigationBarItem(i == selected, { onSelect(i) }, ImageVector.vectorResource(item.iconRes), item.label)
                 }
-                Spacer(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(navInset),
-                )
+            }
+        } else {
+            NavigationBar(
+                modifier = barModifier,
+                windowInsets = if (floating) WindowInsets(0, 0, 0, 0) else WindowInsets.navigationBars,
+            ) {
+                BOTTOM_BAR_ITEMS.forEachIndexed { i, item ->
+                    NavigationBarItem(
+                        selected = i == selected,
+                        onClick = { onSelect(i) },
+                        icon = { Icon(painterResource(item.iconRes), contentDescription = null) },
+                        label = { Text(item.label) },
+                    )
+                }
             }
         }
-    }
-}
-
-@Composable
-private fun StandardBarEntry(
-    item: BottomBarItem,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val p = uiPalette()
-    val tint = if (selected) p.primary else p.onSurfaceVariant
-    Column(
-        modifier
-            .clip(RoundedCornerShape(20.dp))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Box(
-            Modifier
-                .background(
-                    if (selected) p.primaryContainer.copy(alpha = 0.85f) else Color.Transparent,
-                    RoundedCornerShape(16.dp),
-                )
-                .padding(horizontal = 18.dp, vertical = 4.dp),
-        ) {
-            Icon(painterResource(item.iconRes), item.label, Modifier.size(24.dp), tint = tint)
-        }
-        Text(
-            item.label,
-            style = MaterialTheme.typography.labelMedium,
-            color = tint,
-            modifier = Modifier.padding(top = 2.dp),
-        )
     }
 }

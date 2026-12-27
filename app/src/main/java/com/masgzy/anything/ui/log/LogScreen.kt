@@ -1,29 +1,27 @@
 package com.masgzy.anything.ui.log
 
-import com.masgzy.anything.R
-import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -31,39 +29,55 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.masgzy.anything.R
+import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.log.AppLogger
 import com.masgzy.anything.log.AppLogger.Entry
+import com.masgzy.anything.ui.AppIconButton
+import com.masgzy.anything.ui.AppScaffold
+import com.masgzy.anything.ui.AppText
+import com.masgzy.anything.ui.AppTopBar
+import com.masgzy.anything.ui.rememberAppTopBarScrollBehavior
+import com.masgzy.anything.ui.theme.LocalUiMode
+import com.masgzy.anything.ui.theme.uiPalette
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import com.masgzy.anything.ui.AppScaffold
-import com.masgzy.anything.ui.rememberAppTopBarScrollBehavior
-import com.masgzy.anything.ui.AppTopBar
+import top.yukonga.miuix.kmp.basic.HorizontalDivider as MiuixDivider
+import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
+import top.yukonga.miuix.kmp.basic.TabRow as MiuixTabRow
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-/**
- * 调试日志查看页（alpha22，参考 KSU/SukiSU 日志控制台 + 分享模式）：
- *  - 等级筛选 chips（全部/Error/Warn/Info/Debug/Verbose）；
- *  - 时间升序列表，等级着色（E 红 / W 橙 / I 主色 / D-V 灰）；
- *  - 顶栏：返回 / 清空 / 分享（导出文本文件走系统分享面板）。
- */
+private val severityFilters = listOf(
+    -1 to "全部",
+    AppLogger.ERROR to "Error",
+    AppLogger.WARN to "Warn",
+    AppLogger.INFO to "Info",
+    AppLogger.DEBUG to "Debug",
+)
+private val severityLabels = severityFilters.map { it.second }
+
+/** 查看日志快照，按最低等级筛选，支持清空和导出。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LogScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     var entries by remember { mutableStateOf(AppLogger.snapshot()) }
-    var filter by remember { mutableIntStateOf(-1) } // -1 = 全部
-    var exportFile by remember { mutableStateOf<java.io.File?>(null) }
+    var filter by remember { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
+    val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val colors = uiPalette()
 
-    // 离开筛选时刷新快照（进入/返回本页时重取，不做实时订阅 —— 日志是诊断快照）
-    androidx.compose.runtime.LaunchedEffect(filter) {
+    LaunchedEffect(filter) {
+        val threshold = severityFilters[filter].first
         val all = AppLogger.snapshot()
-        entries = if (filter < 0) all else all.filter { it.level >= filter }
+        entries = if (threshold < 0) all else all.filter { it.level >= threshold }
     }
 
     val topBarScroll = rememberAppTopBarScrollBehavior()
@@ -72,23 +86,17 @@ fun LogScreen(onBack: () -> Unit) {
             AppTopBar(
                 title = "调试日志（${entries.size} 条）",
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "返回")
-                    }
+                    LogAction(R.drawable.ic_arrow_back, "返回", miuix, onBack)
                 },
                 actions = {
-                    IconButton(onClick = {
+                    LogAction(R.drawable.ic_delete, "清空日志", miuix) {
                         AppLogger.clear()
                         entries = emptyList()
-                    }) {
-                        Icon(painterResource(R.drawable.ic_delete), contentDescription = "清空日志")
                     }
-                    IconButton(onClick = {
-                        val f = AppLogger.export(context)
+                    LogAction(R.drawable.ic_share, "分享日志", miuix) {
+                        val file = AppLogger.export(context)
                         AppLogger.pruneExports(context)
-                        if (f != null) AppLogger.share(context, f)
-                    }) {
-                        Icon(painterResource(R.drawable.ic_share), contentDescription = "分享日志")
+                        if (file != null) AppLogger.share(context, file)
                     }
                 },
                 scrollBehavior = topBarScroll,
@@ -96,62 +104,51 @@ fun LogScreen(onBack: () -> Unit) {
         },
         scrollBehavior = topBarScroll,
     ) { padding ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 12.dp),
-        ) {
-            // 等级筛选
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val chips = listOf(
-                    -1 to "全部",
-                    AppLogger.ERROR to "Error",
-                    AppLogger.WARN to "Warn",
-                    AppLogger.INFO to "Info",
-                    AppLogger.DEBUG to "Debug",
-                )
-                chips.forEach { (lv, label) ->
-                    FilterChip(
-                        selected = filter == lv,
-                        onClick = { filter = lv },
-                        label = { Text(label) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        ),
-                    )
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (miuix) {
+                MiuixTabRow(tabs = severityLabels, selectedTabIndex = filter, onTabSelected = { filter = it })
+            } else {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    severityLabels.forEachIndexed { index, label ->
+                        FilterChip(selected = filter == index, onClick = { filter = index }, label = { AppText(label) })
+                    }
                 }
             }
 
             if (entries.isEmpty()) {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
+                Box(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                    AppText(
                         "暂无日志\n索引/搜索操作后这里会记录运行轨迹",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        style = if (miuix) MiuixTheme.textStyles.body2 else MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
                     )
                 }
             } else {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = if (miuix) PaddingValues(bottom = 24.dp) else PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (miuix) 0.dp else 8.dp),
                 ) {
-                    items(entries, key = { it.time.toString() + it.message.hashCode() }) { e ->
-                        LogEntryRow(e)
+                    items(entries) { entry ->
+                        if (miuix) {
+                            Column {
+                                LogEntryContent(entry, miuix)
+                                MiuixDivider(Modifier.padding(horizontal = 16.dp))
+                            }
+                        } else {
+                            Card(
+                                Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                            ) {
+                                LogEntryContent(entry, miuix)
+                            }
+                        }
                     }
-                    item { Spacer(Modifier.height(96.dp)) }
                 }
             }
         }
@@ -159,60 +156,50 @@ fun LogScreen(onBack: () -> Unit) {
 }
 
 @Composable
-private fun LogEntryRow(e: Entry) {
-    val levelColor = when (e.level) {
-        AppLogger.ERROR -> MaterialTheme.colorScheme.error
-        AppLogger.WARN -> androidx.compose.ui.graphics.Color(0xFFB57A1F)
-        AppLogger.INFO -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
+private fun LogAction(icon: Int, description: String, miuix: Boolean, onClick: () -> Unit) {
+    AppIconButton(onClick = onClick) {
+        val painter = painterResource(icon)
+        if (miuix) MiuixIcon(painter, description) else Icon(painter, description)
     }
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.fillMaxWidth(),
+}
+
+@Composable
+private fun LogEntryContent(entry: Entry, miuix: Boolean) {
+    val p = uiPalette()
+    val levelColor = when (entry.level) {
+        AppLogger.ERROR -> p.error
+        AppLogger.WARN -> Color(0xFFB57A1F)
+        AppLogger.INFO -> p.primary
+        else -> p.onSurfaceVariant
+    }
+    val level = when (entry.level) {
+        AppLogger.VERBOSE -> "V"
+        AppLogger.DEBUG -> "D"
+        AppLogger.INFO -> "I"
+        AppLogger.WARN -> "W"
+        else -> "E"
+    }
+    val time = remember(entry.time) { SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(entry.time)) }
+    val heading = if (miuix) MiuixTheme.textStyles.footnote2 else MaterialTheme.typography.labelSmall
+    val body = if (miuix) MiuixTheme.textStyles.body2 else MaterialTheme.typography.bodySmall
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(e.time)),
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.padding(horizontal = 3.dp))
-                Text(
-                    e.tag,
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    when (e.level) {
-                        AppLogger.VERBOSE -> "V"
-                        AppLogger.DEBUG -> "D"
-                        AppLogger.INFO -> "I"
-                        AppLogger.WARN -> "W"
-                        else -> "E"
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    color = levelColor,
-                )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppText(time, style = heading, fontFamily = FontFamily.Monospace, color = p.onSurfaceVariant)
+            AppText(entry.tag, style = heading, fontFamily = FontFamily.Monospace, color = p.onSurfaceVariant, modifier = Modifier.weight(1f))
+            if (miuix) {
+                AppText(level, style = MiuixTheme.textStyles.footnote1, color = levelColor)
+            } else {
+                Surface(shape = MaterialTheme.shapes.small, color = levelColor.copy(alpha = 0.12f), contentColor = levelColor) {
+                    AppText(level, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                }
             }
-            Text(
-                e.message,
-                style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            e.error?.let { t ->
-                Text(
-                    t.message ?: t.javaClass.simpleName,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
+        }
+        AppText(entry.message, style = body, fontFamily = FontFamily.Monospace, color = p.onSurface)
+        entry.error?.let { error ->
+            AppText(error.message ?: error.javaClass.simpleName, style = body, fontFamily = FontFamily.Monospace, color = p.error)
         }
     }
 }

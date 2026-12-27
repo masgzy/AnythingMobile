@@ -41,9 +41,7 @@ fun RoleColors.toColorTuple() = ColorTuple(
  *      MATERIAL（默认）= 上面的 M3 方案；
  *      MIUIX = 内层 MiuixTheme（miuix ThemeController：ColorSchemeMode
  *      按主题模式×动态取色映射，keyColor 取用户主色种子，调色板风格
- *      与 M3 共享）+ 外层保留 MaterialTheme 兜底（未迁移的 M3 组件
- *      继续用 material-kolor 方案着色，用户自定义配色不丢失），
- *      chrome 层经 [LocalUiMode] + [uiPalette] 派发取 Miuix 色板。
+ *      与 M3 共享）。原生控件各读各自的主题；共享的自绘内容经 [uiPalette] 取色。
  */
 @Composable
 fun AnythingTheme(
@@ -56,6 +54,7 @@ fun AnythingTheme(
         ThemeMode.DARK -> true
     }
     val context = LocalContext.current
+    val useMonet = settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     // 方案计算不参与重组密集路径（remember 缓存），
     // animateAllColors 是 @Composable 扩展，必须在 remember 之外调用
     val base = remember(settings, dark) {
@@ -65,7 +64,7 @@ fun AnythingTheme(
             colorTuple = settings.roleColors.toColorTuple(),
             style = settings.paletteStyle,
             contrastLevel = settings.themeContrast.toDouble(),
-            dynamicColor = settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+            dynamicColor = useMonet,
             isInvertColors = settings.invertColors,
         )
     }
@@ -75,16 +74,16 @@ fun AnythingTheme(
         // （Monet* 由 miuix 内部经 platformDynamicColors 跟随壁纸）
         val miuixMode = when (settings.themeMode) {
             ThemeMode.SYSTEM ->
-                if (settings.dynamicColor) ColorSchemeMode.MonetSystem else ColorSchemeMode.System
+                if (useMonet) ColorSchemeMode.MonetSystem else ColorSchemeMode.System
             ThemeMode.LIGHT ->
-                if (settings.dynamicColor) ColorSchemeMode.MonetLight else ColorSchemeMode.Light
+                if (useMonet) ColorSchemeMode.MonetLight else ColorSchemeMode.Light
             ThemeMode.DARK ->
-                if (settings.dynamicColor) ColorSchemeMode.MonetDark else ColorSchemeMode.Dark
+                if (useMonet) ColorSchemeMode.MonetDark else ColorSchemeMode.Dark
         }
         // keyColor：静态配色时取用户主色作种子（miuix colorsFromSeed 生成
         // 整套 HyperOS 色板）；动态取色时置 null（跟随壁纸）
         val keyColor: Color? =
-            if (settings.dynamicColor) null else Color(settings.roleColors.primary)
+            if (useMonet) null else Color(settings.roleColors.primary)
         val miuixStyle = remember(settings.paletteStyle) {
             runCatching {
                 ThemePaletteStyle.valueOf(settings.paletteStyle.name)

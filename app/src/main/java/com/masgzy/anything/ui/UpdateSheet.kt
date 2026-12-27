@@ -1,6 +1,5 @@
 package com.masgzy.anything.ui
 
-import com.masgzy.anything.R
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,13 +11,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,82 +22,92 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.masgzy.anything.R
+import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.UpdateRepository
+import com.masgzy.anything.ui.theme.LocalUiMode
+import com.masgzy.anything.ui.theme.uiPalette
+import top.yukonga.miuix.kmp.basic.Card as MiuixCard
+import top.yukonga.miuix.kmp.basic.Text as MiuixText
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
- * 更新弹窗 —— ImageToolbox DefaultUpdateSheet 同构（alpha24）：
- * M3 ModalBottomSheet（拖拽把手）+ 标题行（图标 + 新版本号）+
- * 更新日志正文（GitHub release body 的轻量 markdown 渲染，可滚动）+
- * 确认按钮跳转浏览器到该 Release 页下载（不做应用内下载安装，
- * 与 ImageToolbox FOSS 渠道行为一致：下载与安装交给用户信任的浏览器/安装器）。
+ * 更新说明从 GitHub Release 渲染；下载仍交由浏览器和系统安装器处理。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UpdateSheet(
     release: UpdateRepository.ReleaseInfo,
     onDismiss: () -> Unit,
 ) {
     val uriHandler = LocalUriHandler.current
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        // 标题行：ReleaseAlert 图标 + 「发现新版本 vX」（ImageToolbox TitleItem 同构）
+    val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val palette = uiPalette()
+    // WindowBottomSheet already supplies the horizontal Miuix inset.
+    val horizontalInset = if (miuix) 0.dp else 20.dp
+    AppSheet(onDismissRequest = onDismiss) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 4.dp),
+                .padding(horizontal = horizontalInset, vertical = if (miuix) 12.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                painterResource(R.drawable.ic_system_update_alt),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(26.dp),
-            )
-            Spacer(Modifier.size(12.dp))
-            Text(
+            if (!miuix) {
+                Icon(painterResource(R.drawable.ic_system_update_alt), null, Modifier.size(26.dp), tint = palette.primary)
+                Spacer(Modifier.size(12.dp))
+            }
+            AppText(
                 "发现新版本 ${release.tagName.removePrefix("v")}",
-                style = MaterialTheme.typography.titleLarge,
+                style = if (miuix) MiuixTheme.textStyles.title3 else MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
             )
         }
 
-        // 正文：release body（markdown）轻量渲染，限制高度可滚动
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(max = 380.dp)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-        ) {
-            MarkdownBody(release.body.ifBlank { "（本次发布未填写更新说明）" })
+        val body = release.body.ifBlank { "（本次发布未填写更新说明）" }
+        if (miuix) {
+            MiuixCard(Modifier.weight(1f, fill = false).fillMaxWidth().padding(bottom = 12.dp)) {
+                ReleaseNotes(body, padding = 16.dp)
+            }
+        } else {
+            ReleaseNotes(body, Modifier.weight(1f, fill = false), padding = horizontalInset)
         }
 
         // 按钮行：前往下载（跳 Release 页）+ 下次再说
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
+                .padding(horizontal = horizontalInset)
                 .padding(bottom = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+            horizontalArrangement = Arrangement.spacedBy(10.dp, if (miuix) Alignment.CenterHorizontally else Alignment.End),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(onClick = onDismiss) { Text("下次再说") }
-            FilledTonalButton(
+            val buttonModifier = if (miuix) Modifier.weight(1f) else Modifier
+            AppTextButton(onClick = onDismiss, modifier = buttonModifier) { AppText("下次再说") }
+            AppButton(
                 onClick = { uriHandler.openUri(release.htmlUrl) },
+                modifier = buttonModifier,
             ) {
-                Text("前往下载", fontWeight = FontWeight.Bold)
+                AppText("前往下载")
             }
         }
         // 提示：下载页需按设备架构选 APK
-        Text(
+        AppText(
             "将在浏览器打开 GitHub Release 页面，按设备架构下载对应 APK 安装",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
+            style = if (miuix) MiuixTheme.textStyles.footnote1 else MaterialTheme.typography.bodySmall,
+            color = palette.onSurfaceVariant,
+            modifier = Modifier.padding(start = horizontalInset, end = horizontalInset, bottom = 20.dp),
         )
+    }
+}
+
+@Composable
+private fun ReleaseNotes(body: String, modifier: Modifier = Modifier, padding: androidx.compose.ui.unit.Dp) {
+    Column(modifier.fillMaxWidth().heightIn(max = 380.dp).verticalScroll(rememberScrollState()).padding(horizontal = padding, vertical = 12.dp)) {
+        MarkdownBody(body)
     }
 }
 
@@ -115,22 +120,27 @@ fun UpdateSheet(
  */
 @Composable
 fun MarkdownBody(md: String) {
+    val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val palette = uiPalette()
+    val compactHeading = if (miuix) MiuixTheme.textStyles.subtitle else MaterialTheme.typography.titleSmall
+    val heading = if (miuix) MiuixTheme.textStyles.title4 else MaterialTheme.typography.titleMedium
+    val body = if (miuix) MiuixTheme.textStyles.body2 else MaterialTheme.typography.bodyMedium
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         md.lines().forEach { raw ->
             val line = raw.trimEnd()
             when {
                 line.isBlank() -> Spacer(Modifier.height(6.dp))
 
-                line.startsWith("###") -> Text(
+                line.startsWith("###") -> ReleaseNoteText(
                     inlineStyle(line.removePrefix("###").trim()),
-                    style = MaterialTheme.typography.titleSmall,
+                    style = compactHeading,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = palette.primary,
                 )
 
-                line.startsWith("##") || line.startsWith("#") -> Text(
+                line.startsWith("#") -> ReleaseNoteText(
                     inlineStyle(line.removePrefix("#").removePrefix("#").trim()),
-                    style = MaterialTheme.typography.titleMedium,
+                    style = heading,
                     fontWeight = FontWeight.Bold,
                 )
 
@@ -138,24 +148,38 @@ fun MarkdownBody(md: String) {
                 line.trimStart().startsWith("- ") || line.trimStart().startsWith("* ") -> {
                     val indent = if (line.startsWith("  ") || line.startsWith("\t")) 16.dp else 0.dp
                     Row(Modifier.padding(start = indent)) {
-                        Text(
+                        AppText(
                             "•  ",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary,
+                            style = body,
+                            color = palette.primary,
                         )
-                        Text(
+                        ReleaseNoteText(
                             inlineStyle(line.trimStart().removePrefix("- ").removePrefix("* ").trim()),
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = body,
                         )
                     }
                 }
 
-                else -> Text(
+                else -> ReleaseNoteText(
                     inlineStyle(line),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = body,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ReleaseNoteText(
+    text: AnnotatedString,
+    style: TextStyle,
+    fontWeight: FontWeight? = null,
+    color: Color = uiPalette().onSurface,
+) {
+    if (LocalUiMode.current == DesignStyle.MIUIX) {
+        MiuixText(text, style = style, color = color, fontWeight = fontWeight)
+    } else {
+        Text(text, style = style, color = color, fontWeight = fontWeight)
     }
 }
 

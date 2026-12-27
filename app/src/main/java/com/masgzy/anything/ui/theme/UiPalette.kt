@@ -18,13 +18,12 @@ val LocalUiMode = staticCompositionLocalOf { DesignStyle.MATERIAL }
 /**
  * 双风格共用的色角色集合（M3 色角色命名）。
  *
- * 设计风格切换的本质是「色源切换」：MD3 模式从 MaterialTheme.colorScheme
+ * 共享绘制内容的色源：MD3 模式从 MaterialTheme.colorScheme
  * （material-kolor 调色引擎）取色；Miuix 模式从 MiuixTheme.colorScheme
  * （miuix ThemeController 生成的 HyperOS 色板）取色。两者主色种子
  * （用户自定义主色 / 动态取色）与调色板风格共享同一套设置，
- * 因此 chrome（顶栏/分组卡/底栏/开关）在两种风格下都保持一致的
- * 强调色语义。M3 几何的容器（Surface/AlertDialog 等）继续可用，
- * 未迁移组件的观感由 MaterialTheme 兜底。
+ * 因此图标、玻璃效果、文件类型徽章等应用专属内容在两种风格下
+ * 都保持一致的强调色语义。原生控件直接读取各自的主题。
  */
 @Immutable
 data class UiPalette(
