@@ -24,8 +24,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.masgzy.anything.R
@@ -96,14 +99,13 @@ fun WelcomeScreen(onFinish: () -> Unit) {
 @Composable
 private fun WelcomePage(step: WelcomeStep, miuix: Boolean) {
     val palette = uiPalette()
-    val alignment = if (miuix) Alignment.CenterHorizontally else Alignment.Start
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val pageHeight = maxHeight
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = pageHeight)
                 .padding(horizontal = 28.dp, vertical = 24.dp),
-            horizontalAlignment = alignment,
-            verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp, BiasAlignment.Vertical(-0.36f)),
         ) {
             if (miuix) {
                 MiuixCard(
@@ -120,21 +122,22 @@ private fun WelcomePage(step: WelcomeStep, miuix: Boolean) {
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 ) {
-                    Box(Modifier.size(104.dp), contentAlignment = Alignment.Center) {
-                        Icon(painterResource(step.icon), null, Modifier.size(52.dp))
+                    Box(Modifier.size(96.dp), contentAlignment = Alignment.Center) {
+                        Icon(painterResource(step.icon), null, Modifier.size(48.dp))
                     }
                 }
             }
             AppText(
                 step.title,
-                style = if (miuix) MiuixTheme.textStyles.title1 else MaterialTheme.typography.displaySmall,
-                textAlign = if (miuix) TextAlign.Center else TextAlign.Start,
+                modifier = Modifier.semantics { heading() },
+                style = if (miuix) MiuixTheme.textStyles.title1 else MaterialTheme.typography.headlineLarge,
+                textAlign = TextAlign.Center,
             )
             AppText(
                 step.summary,
                 style = if (miuix) MiuixTheme.textStyles.body1 else MaterialTheme.typography.bodyLarge,
                 color = palette.onSurfaceVariant,
-                textAlign = if (miuix) TextAlign.Center else TextAlign.Start,
+                textAlign = TextAlign.Center,
             )
         }
     }

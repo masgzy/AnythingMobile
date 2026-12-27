@@ -35,7 +35,7 @@ import com.masgzy.anything.ui.theme.PaletteStyle
  *     特权通道收录应用数据目录的文件名（Android 11+ 隔离区）；
  *   - 筛选文字显示时长：点「所有」展开类别钮后，文字标签自动显示的时长
  *     （5 秒后消失，点击重新显示；可选不显示/3/5/10 秒/常驻）；
- *   - 结果排序：按名称 / 按时间（对应原版 FileSortSettings.NAME/TIME）；
+ *   - 结果排序：按名称长度 / 按修改时间，各支持升序和降序；
  *   - 悬浮分页底栏：结果超一页时底部悬浮翻页条（默认开启）；
  *   - 液态玻璃底栏：底栏毛玻璃质感（Android 12+ 完整效果，默认关）；
  *   - 搜索目录（SAF 文件夹选择器授权，目录清单一并持久化）；
@@ -62,7 +62,7 @@ data class AppSettings(
     val scanAndroidData: Boolean = false,
     /** 筛选钮文字标签显示时长（秒）：0=不自动显示，-1=常驻，>0=自动隐藏秒数。 */
     val filterLabelSeconds: Int = 5,
-    val sortByName: Boolean = true,
+    val searchSort: SearchSort = SearchSort.NAME_ASCENDING,
     /** 悬浮分页底栏：结果超一页时显示悬浮翻页条（默认开启）。 */
     val showPaginator: Boolean = true,
     /** 液态玻璃底栏：底栏/翻页条毛玻璃质感（Android 12+ 完整效果）。 */
@@ -165,7 +165,10 @@ class SettingsRepository(context: Context) {
         autoScanOnEnter = prefs.getBoolean(KEY_AUTO_SCAN, true),
         scanAndroidData = prefs.getBoolean(KEY_SCAN_ANDROID_DATA, false),
         filterLabelSeconds = prefs.getInt(KEY_FILTER_LABEL_SECONDS, 5),
-        sortByName = prefs.getBoolean(KEY_SORT_NAME, true),
+        searchSort = SearchSort.fromPreference(
+            prefs.getString(KEY_SEARCH_SORT, null),
+            prefs.getBoolean(KEY_SORT_NAME, true),
+        ),
         showPaginator = prefs.getBoolean(KEY_SHOW_PAGINATOR, true),
         liquidGlass = prefs.getBoolean(KEY_LIQUID_GLASS, false),
         // 三模式迁移（alpha26）：优先读新 key；旧用户按 scopedSearchOnly 布尔
@@ -216,7 +219,10 @@ class SettingsRepository(context: Context) {
 
     fun setFilterLabelSeconds(v: Int) = put(KEY_FILTER_LABEL_SECONDS, v)
 
-    fun setSortByName(v: Boolean) = put(KEY_SORT_NAME, v)
+    fun setSearchSort(v: SearchSort) = prefs.edit {
+        putString(KEY_SEARCH_SORT, v.name)
+        putBoolean(KEY_SORT_NAME, v.byName) // 保留旧版可读的排序字段。
+    }
 
     fun setShowPaginator(v: Boolean) = put(KEY_SHOW_PAGINATOR, v)
 
@@ -259,6 +265,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_AUTO_SCAN = "auto_scan_on_enter"
         private const val KEY_SCAN_ANDROID_DATA = "scan_android_data"
         private const val KEY_FILTER_LABEL_SECONDS = "filter_label_seconds"
+        private const val KEY_SEARCH_SORT = "search_sort"
         private const val KEY_SORT_NAME = "sort_by_name"
         private const val KEY_SHOW_PAGINATOR = "show_paginator"
         private const val KEY_LIQUID_GLASS = "liquid_glass"

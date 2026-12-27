@@ -1,13 +1,15 @@
 package com.masgzy.anything.ui
 
-import com.masgzy.anything.R
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -16,30 +18,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.vectorResource
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.masgzy.anything.R
 import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
 import top.yukonga.miuix.kmp.basic.NavigationBar as MiuixNavigationBar
 import top.yukonga.miuix.kmp.basic.NavigationBarItem as MiuixNavigationBarItem
 import top.yukonga.miuix.kmp.blur.Backdrop
-
-/**
- * 分页底栏（搜索 / 目录 / 设置三页切换）。
- *
- * 常规导航（浮动或贴底）用对应设计体系的原生控件。
- * 只有显式启用液态玻璃时才采用 NPatch 风格的可拖拽胶囊。
- *
- * 悬浮时页面内容延伸到底栏之下（玻璃取样需要），各页滚动列表
- * 用 [FLOATING_BAR_CONTENT_PADDING] 预留尾部空隙。
- */
 
 /** 底栏三个入口（图标 + 标签）。 */
 data class BottomBarItem(val label: String, val iconRes: Int)
@@ -59,15 +51,16 @@ val BOTTOM_BAR_ITEMS = listOf(
  */
 val LocalFloatingBarPadding = staticCompositionLocalOf { 88.dp }
 
-/** 兼容旧引用（无 CompositionLocal 环境时的保底值）。 */
-internal val FLOATING_BAR_CONTENT_PADDING = 88.dp
-
 /**
+ * 分页底栏（搜索 / 目录 / 设置三页切换）。
+ * 悬浮时共用可拖拽胶囊：普通模式用高斯模糊，液态玻璃另加折射与高光。
+ * 无法取样时仍保留同款实色胶囊；只有贴底形态使用设计体系的原生导航栏。
+ *
  * @param selected 当前选中 tab（0 搜索 / 1 目录 / 2 设置）
  * @param onSelect 切换回调
  * @param floating true=悬浮胶囊（NPatch 底栏）；false=通栏贴底
- * @param glass 液态玻璃（悬浮形态 + API 33+ 时生效；null backdrop 自动降级 None）
- * @param backdrop miuix-blur 页面层录制（glass=true 时由调用方提供）
+ * @param glass 液态玻璃；关闭时用普通高斯模糊。
+ * @param backdrop 两种悬浮背景共用的页面录制层（API 33+）；缺失或不支持时用实色。
  * @param onBarHeight 实测总占位高度回调（含 inset 与呼吸空隙，供 LocalFloatingBarPadding）
  */
 @Composable
@@ -78,45 +71,42 @@ fun FloatingBottomBar(
     glass: Boolean,
     backdrop: Backdrop?,
     modifier: Modifier = Modifier,
-    onBarHeight: (androidx.compose.ui.unit.Dp) -> Unit = {},
+    onBarHeight: (Dp) -> Unit = {},
 ) {
-    val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val density = LocalDensity.current
-    // 底栏配色随设计风格：MD3 = material-kolor 色板；Miuix = HyperOS 色板
-    val p = uiPalette()
+    val reportBarHeight = Modifier.onSizeChanged {
+        onBarHeight(with(density) { it.height.toDp() } + 8.dp)
+    }
 
-    if (floating && glass && backdrop != null) {
+    if (floating) {
+        val p = uiPalette()
+        val controlsInsets = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
         Box(
             modifier
                 .fillMaxWidth()
-                .padding(bottom = 12.dp + navInset),
+                // 实测外层高度：系统栏 inset 变化而胶囊大小不变时也能更新占位。
+                .then(reportBarHeight)
+                .windowInsetsPadding(controlsInsets)
+                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
             contentAlignment = Alignment.BottomCenter,
         ) {
             FloatingGlassBottomBar(
-                modifier = Modifier
-                    .padding(horizontal = 12.dp)
-                    // NPatch 公式：栏高 + 12dp 下边距 + 8dp 呼吸 + 导航栏 inset
-                    .onSizeChanged {
-                        onBarHeight(
-                            with(density) { it.height.toDp() } + 12.dp + 8.dp + navInset,
-                        )
-                    },
                 items = BOTTOM_BAR_ITEMS,
                 selectedIndex = { selected },
                 onSelected = onSelect,
                 backdrop = backdrop,
-                mode = FloatingBottomBarMode.LiquidGlass,
+                mode = if (glass) FloatingBottomBarMode.LiquidGlass else FloatingBottomBarMode.Blur,
                 colors = FloatingBottomBarColors(
                     containerColor = p.surfaceContainer,
                     indicatorColor = p.primary,
                     contentColor = p.onSurface,
                     activeContentColor = p.primary,
                 ),
-                iconContent = { item, index, previewSelected ->
+                iconContent = { item, _, _ ->
                     FloatingGlassBottomBarIcon(
-                        selected = previewSelected || index == selected,
-                        selectedIcon = painterResource(item.iconRes),
-                        unselectedIcon = painterResource(item.iconRes),
+                        painter = painterResource(item.iconRes),
+                        contentDescription = null,
                     )
                 },
                 labelContent = { item, index ->
@@ -129,19 +119,9 @@ fun FloatingBottomBar(
         }
     } else {
         val miuix = LocalUiMode.current == DesignStyle.MIUIX
-        val shape = RoundedCornerShape(if (miuix) 22.dp else 28.dp)
-        val barModifier = modifier.fillMaxWidth().onSizeChanged {
-            onBarHeight(with(density) { it.height.toDp() } + 8.dp)
-        }.then(
-            if (floating) Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp + navInset)
-                .shadow(6.dp, shape).clip(shape) else Modifier,
-        )
+        val barModifier = modifier.fillMaxWidth().then(reportBarHeight)
         if (miuix) {
-            MiuixNavigationBar(
-                modifier = barModifier,
-                showDivider = !floating,
-                defaultWindowInsetsPadding = !floating,
-            ) {
+            MiuixNavigationBar(modifier = barModifier) {
                 BOTTOM_BAR_ITEMS.forEachIndexed { i, item ->
                     MiuixNavigationBarItem(i == selected, { onSelect(i) }, ImageVector.vectorResource(item.iconRes), item.label)
                 }
@@ -149,7 +129,7 @@ fun FloatingBottomBar(
         } else {
             NavigationBar(
                 modifier = barModifier,
-                windowInsets = if (floating) WindowInsets(0, 0, 0, 0) else WindowInsets.navigationBars,
+                windowInsets = WindowInsets.navigationBars,
             ) {
                 BOTTOM_BAR_ITEMS.forEachIndexed { i, item ->
                     NavigationBarItem(

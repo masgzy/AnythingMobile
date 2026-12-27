@@ -15,7 +15,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -43,7 +42,6 @@ import com.masgzy.anything.ui.AppIconButton
 import com.masgzy.anything.ui.AppScaffold
 import com.masgzy.anything.ui.AppText
 import com.masgzy.anything.ui.AppTopBar
-import com.masgzy.anything.ui.rememberAppTopBarScrollBehavior
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
 import java.text.SimpleDateFormat
@@ -64,7 +62,6 @@ private val severityFilters = listOf(
 private val severityLabels = severityFilters.map { it.second }
 
 /** 查看日志快照，按最低等级筛选，支持清空和导出。 */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LogScreen(onBack: () -> Unit) {
     val context = LocalContext.current
@@ -80,7 +77,6 @@ fun LogScreen(onBack: () -> Unit) {
         entries = if (threshold < 0) all else all.filter { it.level >= threshold }
     }
 
-    val topBarScroll = rememberAppTopBarScrollBehavior()
     AppScaffold(
         topBar = {
             AppTopBar(
@@ -99,10 +95,8 @@ fun LogScreen(onBack: () -> Unit) {
                         if (file != null) AppLogger.share(context, file)
                     }
                 },
-                scrollBehavior = topBarScroll,
             )
         },
-        scrollBehavior = topBarScroll,
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             if (miuix) {

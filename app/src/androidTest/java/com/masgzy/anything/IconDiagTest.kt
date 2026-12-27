@@ -22,6 +22,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -50,6 +51,32 @@ class IconDiagTest {
         "v4_handfile_genpd" to R.drawable.ic_diag_v4_handfile_genpd,
         "v5_spaces" to R.drawable.ic_diag_v5_spaces,
     )
+
+    @Test
+    fun symbolsStartingWithRelativeMoveKeepTheirTransparentMargin() {
+        val symbols = listOf(
+            R.drawable.ic_check_circle, R.drawable.ic_check, R.drawable.ic_arrow_back,
+            R.drawable.ic_sort_by_alpha, R.drawable.ic_swap_horiz,
+        )
+        val size = 96
+        val margin = 4
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+        for (res in symbols) {
+            bitmap.eraseColor(android.graphics.Color.TRANSPARENT)
+            val drawable = requireNotNull(rule.activity.getDrawable(res))
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+            var painted = 0
+            for (y in 0 until size) for (x in 0 until size) {
+                if (android.graphics.Color.alpha(bitmap.getPixel(x, y)) <= 128) continue
+                painted++
+                assertTrue("${rule.activity.resources.getResourceEntryName(res)} clips at ($x, $y)",
+                    x in margin until (size - margin) && y in margin until (size - margin))
+            }
+            assertTrue("Icon is blank: $res", painted > 150)
+        }
+    }
 
     @Test
     fun iconPixelMatrix() {

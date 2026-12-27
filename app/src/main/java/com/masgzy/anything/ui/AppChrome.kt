@@ -8,23 +8,27 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.TopAppBarScrollBehavior
-import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.ui.theme.LocalUiMode
@@ -36,61 +40,43 @@ import top.yukonga.miuix.kmp.window.WindowDialog
  * 共用页面槽位，分别交给 Material 3 和 Miuix 的原生骨架与控件。
  */
 
-/** 页面骨架：M3 Scaffold 与 miuix Scaffold 派发（两者 content 语义一致）。
- *
- * [scrollBehavior] 仅 MATERIAL 分支消费：把顶栏的 nestedScroll 接进
- * Scaffold（大标题随内容滚动折叠）；MIUIX 顶栏无折叠概念，传了也忽略。
- */
-@OptIn(ExperimentalMaterial3Api::class)
+/** 页面骨架：M3 Scaffold 与 Miuix Scaffold 派发（两者 content 语义一致）。 */
 @Composable
 fun AppScaffold(
     topBar: @Composable () -> Unit = {},
     modifier: Modifier = Modifier,
     containerColor: Color = uiPalette().surface,
     bottomBar: @Composable () -> Unit = {},
-    scrollBehavior: TopAppBarScrollBehavior? = null,
+    drawBehindBottomNavigation: Boolean = false,
     content: @Composable (PaddingValues) -> Unit,
 ) {
+    // The main shell measures its navigation including the system inset, so don't reserve it twice.
+    val safeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    val contentInsets = if (drawBehindBottomNavigation) {
+        safeInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+    } else safeInsets
     if (LocalUiMode.current == DesignStyle.MIUIX) {
         top.yukonga.miuix.kmp.basic.Scaffold(
             modifier = modifier,
             topBar = topBar,
             bottomBar = bottomBar,
             containerColor = containerColor,
+            contentWindowInsets = contentInsets,
             content = content,
         )
     } else {
         androidx.compose.material3.Scaffold(
-            modifier = modifier.then(
-                scrollBehavior?.let { Modifier.nestedScroll(it.nestedScrollConnection) } ?: Modifier
-            ),
+            modifier = modifier,
             topBar = topBar,
             bottomBar = bottomBar,
             containerColor = containerColor,
+            contentWindowInsets = contentInsets,
             content = content,
         )
     }
 }
 
-/**
- * MD3 大标题顶栏的滚动行为。Miuix 风格无折叠顶栏概念返回 null，
- * 屏幕侧拿到的可空值直接透传 [AppScaffold]/[AppTopBar] 即可。
- * （KSU Material 同款：TopAppBarDefaults.exitUntilCollapsedScrollBehavior）
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun rememberAppTopBarScrollBehavior(): TopAppBarScrollBehavior? {
-    if (LocalUiMode.current == DesignStyle.MIUIX) return null
-    return TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
-}
-
-/**
- * 页面顶栏：普通标题页（设置/目录/日志/教程）双风格派发。
- * MIUIX 走 miuix SmallTopAppBar（HyperOS 顶栏几何与配色，小标题）；
- * MATERIAL 走 M3 LargeTopAppBar（大标题 + 随滚动折叠到小标题，
- * KSU Material / ImageToolbox 的 MD3 观感标志）。
- * 搜索页的自定义搜索框顶栏不在此列。
- */
+/** 两种风格都使用单行顶栏，让标题、返回键和操作同排。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppTopBar(
@@ -98,7 +84,6 @@ fun AppTopBar(
     modifier: Modifier = Modifier,
     navigationIcon: (@Composable () -> Unit)? = null,
     actions: @Composable () -> Unit = {},
-    scrollBehavior: TopAppBarScrollBehavior? = null,
 ) {
     val p = uiPalette()
     if (LocalUiMode.current == DesignStyle.MIUIX) {
@@ -111,19 +96,18 @@ fun AppTopBar(
             actions = { actions() },
         )
     } else {
-        LargeTopAppBar(
-            title = { Text(title) },
+        TopAppBar(
+            title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             modifier = modifier,
             navigationIcon = { navigationIcon?.invoke() },
             actions = { actions() },
-            colors = TopAppBarDefaults.largeTopAppBarColors(
+            colors = TopAppBarDefaults.topAppBarColors(
                 containerColor = p.surface,
                 scrolledContainerColor = p.surface,
                 titleContentColor = p.onSurface,
                 navigationIconContentColor = p.onSurface,
                 actionIconContentColor = p.onSurface,
             ),
-            scrollBehavior = scrollBehavior,
         )
     }
 }

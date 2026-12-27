@@ -19,7 +19,6 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,11 +33,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -57,13 +58,14 @@ import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
@@ -168,36 +170,32 @@ private const val GRAVITY_DIR_THRESHOLD_SQ = 0.01f
 @Composable
 private fun rememberGravityRotatedHighlight(
     base: Highlight,
-    tilt: DeviceTilt,
-    extraDegrees: Float = 0f,
-): Highlight {
-    val baseStyle = base.style as BloomStroke
-    val rotatedPrimary = remember(tilt, baseStyle.primaryLight, extraDegrees) {
-        val basePrimary = baseStyle.primaryLight
-        val gx = tilt.gravityX
-        val gy = tilt.gravityY
+    tilt: State<DeviceTilt>?,
+    extraDegrees: Float,
+): State<Highlight> = remember(base, tilt, extraDegrees) {
+    val radians = extraDegrees * PI / 180.0
+    val c = cos(radians).toFloat()
+    val s = sin(radians).toFloat()
+    derivedStateOf {
+        val baseStyle = base.style as BloomStroke
+        val currentTilt = tilt?.value ?: DeviceTilt.Zero
+        val gx = currentTilt.gravityX
+        val gy = currentTilt.gravityY
         val gMagSq = gx * gx + gy * gy
-        val (lx0, ly0) = if (gMagSq > GRAVITY_DIR_THRESHOLD_SQ) {
-            val invMag = 1f / sqrt(gMagSq)
-            (gx * invMag) to (gy * invMag)
-        } else {
-            0f to -1f
-        }
-        val rad = extraDegrees * PI / 180.0
-        val c = cos(rad).toFloat()
-        val s = sin(rad).toFloat()
-        val lx = c * lx0 - s * ly0
-        val ly = s * lx0 + c * ly0
-        basePrimary.copy(
-            position = LightPosition(
-                x = LIGHT_REF_X + lx,
-                y = LIGHT_REF_Y + ly,
-                z = basePrimary.position.z,
+        val invMag = if (gMagSq > GRAVITY_DIR_THRESHOLD_SQ) 1f / sqrt(gMagSq) else 0f
+        val lx = gx * invMag
+        val ly = if (invMag > 0f) gy * invMag else -1f
+        base.copy(
+            style = baseStyle.copy(
+                primaryLight = baseStyle.primaryLight.copy(
+                    position = LightPosition(
+                        x = LIGHT_REF_X + c * lx - s * ly,
+                        y = LIGHT_REF_Y + s * lx + c * ly,
+                        z = baseStyle.primaryLight.position.z,
+                    ),
+                ),
             ),
         )
-    }
-    return remember(base, rotatedPrimary) {
-        base.copy(style = baseStyle.copy(primaryLight = rotatedPrimary))
     }
 }
 
@@ -217,9 +215,16 @@ fun <T> FloatingBottomBar(
     liquidGlassBlurRadius: Dp = 4.dp,
     dynamicGravityHighlight: Boolean = true,
 ) {
-    val isInDark = isSystemInDarkTheme()
-    val pillShape = remember { CircleShape }
-    val effectiveMode = if (backdrop == null && mode != FloatingBottomBarMode.None) FloatingBottomBarMode.None else mode
+    if (items.isEmpty()) return
+
+    val isInDark = colors.containerColor.luminance() < 0.5f
+    val pillShape = CircleShape
+    // miuix-blur 0.9.4 uses RuntimeShader even for the Gaussian backdrop.
+    val effectiveMode = if (backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        FloatingBottomBarMode.None
+    } else {
+        mode
+    }
     val isLiquidGlassMode = effectiveMode == FloatingBottomBarMode.LiquidGlass
     val isBlurMode = effectiveMode == FloatingBottomBarMode.Blur
     val isGlassTransparent = isLiquidGlassMode && liquidGlassBlurRadius <= 0.dp
@@ -228,7 +233,8 @@ fun <T> FloatingBottomBar(
         else if (isLiquidGlassMode) colors.containerColor.copy(0.4f)
         else colors.containerColor
 
-    val tabsBackdrop = rememberLayerBackdrop()
+    // The blurred/fallback pill samples only the page; the optical indicator also samples the tabs.
+    val tabsBackdrop = if (isLiquidGlassMode) rememberLayerBackdrop() else null
     val density = LocalDensity.current
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
     val animationScope = rememberCoroutineScope()
@@ -257,10 +263,12 @@ fun <T> FloatingBottomBar(
     val onTabLongPressUpdated by rememberUpdatedState(onTabLongPress)
 
     val gestureIndices = remember { IntArray(2) }
+    var dragPosition by remember { mutableFloatStateOf(0f) }
+    var dragOffsetPx by remember { mutableFloatStateOf(0f) }
 
     fun indexAt(positionX: Float): Int {
         if (tabWidthPx == 0f) return currentIndex
-        val horizontalPaddingPx = with(density) { 4.dp.toPx() }
+        val horizontalPaddingPx = with(density) { 4.dp.roundToPx() }
         val logicalX = if (isLtr) positionX else totalWidthPx - positionX
         return ((logicalX - horizontalPaddingPx) / tabWidthPx)
             .toInt()
@@ -281,10 +289,12 @@ fun <T> FloatingBottomBar(
             onDragStarted = { position ->
                 gestureIndices[0] = currentIndex
                 gestureIndices[1] = indexAt(position.x)
-                updateValue(gestureIndices[1].toFloat())
+                dragPosition = gestureIndices[1].toFloat()
+                dragOffsetPx = 0f
+                updateValue(dragPosition)
             },
             onDragStopped = {
-                val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                val targetIndex = dragPosition.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
                 if (currentIndex != targetIndex) {
                     currentIndex = targetIndex
                     onSelectedUpdated(targetIndex)
@@ -295,20 +305,21 @@ fun <T> FloatingBottomBar(
                 }
             },
             onDragCancelled = {
-                currentIndex = gestureIndices[0]
-                updateValue(gestureIndices[0].toFloat())
+                updateValue(currentIndex.toFloat())
                 animationScope.launch {
                     offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                 }
             },
             onDrag = { _, dragAmount ->
                 if (tabWidthPx > 0f && dragAmount.x != 0f) {
-                    updateValue(
-                        (targetValue + dragAmount.x / tabWidthPx * if (isLtr) 1f else -1f)
-                            .fastCoerceIn(0f, (tabsCount - 1).toFloat())
-                    )
+                    // Track the gesture independently of the spring's asynchronous target updates.
+                    val delta = dragAmount.x / tabWidthPx * if (isLtr) 1f else -1f
+                    dragPosition = (dragPosition + delta).fastCoerceIn(0f, (tabsCount - 1).toFloat())
+                    updateValue(dragPosition)
+                    dragOffsetPx += dragAmount.x
+                    val newOffset = dragOffsetPx
                     animationScope.launch {
-                        offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
+                        offsetAnimation.snapTo(newOffset)
                     }
                 }
             },
@@ -348,13 +359,13 @@ fun <T> FloatingBottomBar(
         }
     }
 
-    val tabsContent: @Composable RowScope.() -> Unit = {
+    val tabsContent: @Composable RowScope.(interactive: Boolean) -> Unit = { interactive ->
         val scale = LocalFloatingBottomBarTabScale.current
         val contentColor = LocalFloatingBottomBarContentColor.current
         items.forEachIndexed { index, item ->
-            Column(
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 76.dp)
+            // Copies drawn for the indicator are visual only: no focus or TalkBack targets.
+            val tabInteraction = if (interactive) {
+                Modifier
                     .semantics(mergeDescendants = true) {
                         selected = index == currentIndex
                         role = Role.Tab
@@ -375,6 +386,13 @@ fun <T> FloatingBottomBar(
                         }
                     }
                     .focusable()
+            } else {
+                Modifier
+            }
+            Column(
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 76.dp)
+                    .then(tabInteraction)
                     .fillMaxHeight()
                     .weight(1f)
                     .graphicsLayer {
@@ -396,8 +414,8 @@ fun <T> FloatingBottomBar(
     }
 
     val interactiveHighlight =
-        if (isLiquidGlassMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            remember(animationScope, tabWidthPx) {
+        if (isLiquidGlassMode) {
+            remember(animationScope, dampedDragAnimation, isLtr) {
                 InteractiveHighlight(
                     animationScope = animationScope,
                     position = { size, _ ->
@@ -413,15 +431,17 @@ fun <T> FloatingBottomBar(
             null
         }
 
-    val tilt = if (isLiquidGlassMode && dynamicGravityHighlight) {
-        rememberDeviceTilt().value
-    } else {
-        DeviceTilt.Zero
-    }
-    val baseHighlight = rememberGravityRotatedHighlight(iosIndicatorSpecular, tilt, extraDegrees = -45f)
-    val pillHighlight = rememberGravityRotatedHighlight(iosIndicatorSpecular, tilt, extraDegrees = 90f)
-
-    val combinedBackdrop = if (backdrop != null) rememberCombinedBackdrop(backdrop, tabsBackdrop) else null
+    // Resolve tilt in the draw phase instead of recomposing the tab tree on every sensor update.
+    val tilt = if (isLiquidGlassMode && dynamicGravityHighlight) rememberDeviceTilt() else null
+    val baseHighlight = if (isLiquidGlassMode) {
+        rememberGravityRotatedHighlight(iosIndicatorSpecular, tilt, extraDegrees = -45f)
+    } else null
+    val pillHighlight = if (isLiquidGlassMode) {
+        rememberGravityRotatedHighlight(iosIndicatorSpecular, tilt, extraDegrees = 90f)
+    } else null
+    val combinedBackdrop = if (backdrop != null && tabsBackdrop != null) {
+        rememberCombinedBackdrop(backdrop, tabsBackdrop)
+    } else null
 
     Box(
         modifier = modifier.width(IntrinsicSize.Min),
@@ -430,11 +450,12 @@ fun <T> FloatingBottomBar(
         CompositionLocalProvider(LocalFloatingBottomBarContentColor provides colors.contentColor) {
             Row(
                 Modifier
-                    .onGloballyPositioned { coords ->
-                        totalWidthPx = coords.size.width.toFloat()
-                        val contentWidthPx = totalWidthPx - with(density) { 8.dp.toPx() }
+                    .onSizeChanged { size ->
+                        totalWidthPx = size.width.toFloat()
+                        val contentWidthPx = totalWidthPx - with(density) { 4.dp.roundToPx() * 2 }
                         tabWidthPx = (contentWidthPx / tabsCount).coerceAtLeast(0f)
                     }
+                    .selectableGroup()
                     .graphicsLayer { translationX = panelOffset }
                     .dropShadow(
                         shape = pillShape,
@@ -459,7 +480,7 @@ fun <T> FloatingBottomBar(
                                         )
                                     }
                                 },
-                                highlight = { baseHighlight.copy(alpha = 0.75f) },
+                                highlight = { baseHighlight?.value?.copy(alpha = 0.75f) },
                                 layerBlock = {
                                     val width = size.width.coerceAtLeast(1f)
                                     val s = lerp(1f, 1f + 16.dp.toPx() / width, dampedDragAnimation.pressProgress)
@@ -494,11 +515,10 @@ fun <T> FloatingBottomBar(
                     .height(64.dp)
                     .padding(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                content = tabsContent
-            )
+            ) { tabsContent(true) }
         }
 
-        if (isLiquidGlassMode && backdrop != null) {
+        if (backdrop != null && tabsBackdrop != null) {
             CompositionLocalProvider(
                 LocalFloatingBottomBarTabScale provides {
                     lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
@@ -531,7 +551,7 @@ fun <T> FloatingBottomBar(
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    tabsContent()
+                    tabsContent(false)
                 }
             }
         }
@@ -560,7 +580,7 @@ fun <T> FloatingBottomBar(
                                     )
                                 }
                             },
-                            highlight = { pillHighlight.copy(alpha = dampedDragAnimation.pressProgress) },
+                            highlight = { pillHighlight?.value?.copy(alpha = dampedDragAnimation.pressProgress) },
                             layerBlock = {
                                 scaleX = dampedDragAnimation.scaleX
                                 scaleY = dampedDragAnimation.scaleY
@@ -608,15 +628,14 @@ fun <T> FloatingBottomBar(
                             Modifier
                                 .clearAndSetSemantics {}
                                 .wrapContentWidth(align = Alignment.Start, unbounded = true)
-                                .requiredWidth(with(density) { (totalWidthPx - 8.dp.toPx()).toDp() })
+                                .requiredWidth(with(density) { (tabWidthPx * tabsCount).toDp() })
                                 .height(56.dp)
                                 .graphicsLayer {
                                     val progressOffset = dampedDragAnimation.value * tabWidthPx
                                     translationX = if (isLtr) -progressOffset else progressOffset
                                 },
-                            verticalAlignment = Alignment.CenterVertically,
-                            content = tabsContent
-                        )
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) { tabsContent(false) }
                     }
                 }
             }

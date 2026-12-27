@@ -9,7 +9,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -70,11 +69,9 @@ private val helpSections = listOf(
     )),
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SyntaxHelpScreen(onBack: () -> Unit) {
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
-    val topBarScroll = rememberAppTopBarScrollBehavior()
     AppScaffold(
         containerColor = if (miuix) uiPalette().background else MaterialTheme.colorScheme.surface,
         topBar = {
@@ -86,10 +83,8 @@ fun SyntaxHelpScreen(onBack: () -> Unit) {
                         if (miuix) MiuixIcon(painter, "返回") else Icon(painter, "返回")
                     }
                 },
-                scrollBehavior = topBarScroll,
             )
         },
-        scrollBehavior = topBarScroll,
     ) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())

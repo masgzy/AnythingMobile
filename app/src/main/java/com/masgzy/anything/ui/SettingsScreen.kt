@@ -38,7 +38,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
@@ -63,6 +62,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -77,6 +77,7 @@ import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.PalettePreset
 import com.masgzy.anything.data.RoleColors
 import com.masgzy.anything.data.ScanPhase
+import com.masgzy.anything.data.SearchSort
 import com.masgzy.anything.data.ShizukuAccess
 import com.masgzy.anything.data.ThemeMode
 import com.masgzy.anything.log.AppLogger
@@ -88,14 +89,12 @@ import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
 import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
  * 两种风格共用设置状态和回调；下面的渲染函数分别使用 MD3 与 Miuix 控件。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     viewModel: AppViewModel,
@@ -107,6 +106,7 @@ fun SettingsScreen(
     val repoState by viewModel.repo.state.collectAsStateWithLifecycle()
     val scanning = repoState.phase != ScanPhase.IDLE
     val monetAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val miuix = LocalUiMode.current == DesignStyle.MIUIX
     val shizukuState by viewModel.shizukuState.collectAsStateWithLifecycle()
     val externalCount by viewModel.externalCount.collectAsStateWithLifecycle()
     val privCacheBytes by viewModel.privCacheBytes.collectAsStateWithLifecycle()
@@ -132,12 +132,11 @@ fun SettingsScreen(
         DesignStyle.MATERIAL -> "Material Design 3"
         DesignStyle.MIUIX -> "Miuix · HyperOS 风格"
     }
-    val sortLabel = if (settings.sortByName) "按名称" else "按时间"
+    val sortLabel = stringResource(settings.searchSort.labelRes)
 
-    val topBarScroll = rememberAppTopBarScrollBehavior()
     AppScaffold(
-        topBar = { AppTopBar("设置", scrollBehavior = topBarScroll) },
-        scrollBehavior = topBarScroll,
+        topBar = { AppTopBar("设置") },
+        drawBehindBottomNavigation = true,
     ) { padding ->
         Column(
             Modifier
@@ -146,7 +145,7 @@ fun SettingsScreen(
                 .verticalScroll(rememberScrollState())
                 // MD3 = 16dp（KSU 分段卡同款边距）；Miuix = 12dp（NPatch 卡边距）
                 .padding(
-                    horizontal = if (LocalUiMode.current == DesignStyle.MIUIX) 12.dp else 16.dp,
+                    horizontal = if (miuix) 12.dp else 16.dp,
                 )
                 .padding(top = 4.dp, bottom = 24.dp)
                 // 悬浮底栏实测占位（NPatch LocalFloatingBottomBarPadding 同款）：
@@ -183,7 +182,7 @@ fun SettingsScreen(
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_palette),
                     title = "配色方案",
-                    subtitle = paletteSubtitle(settings, monetAvailable),
+                    subtitle = paletteSubtitle(settings, monetAvailable, miuix),
                     onClick = { showPaletteSheet = true },
                     leading = {
                         // 当前主色预览圆点
@@ -191,7 +190,7 @@ fun SettingsScreen(
                             Modifier
                                 .size(40.dp)
                                 .clip(CircleShape)
-                                .background(Color(settings.roleColors.primary))
+                                .background(uiPalette().primary)
                                 .border(
                                     width = 2.dp,
                                     color = uiPalette().outlineVariant,
@@ -200,31 +199,31 @@ fun SettingsScreen(
                         )
                     },
                 )
-                SwitchItem(
-                    icon = painterResource(R.drawable.ic_tonality),
-                    title = "Amoled模式",
-                    subtitle = "如果启用，在夜间模式下背景色将设为纯黑（仅 Material Design 3）",
-                    checked = settings.amoled,
-                    onCheckedChange = {
-                        viewModel.updateSettings { s -> s.copy(amoled = it) }
-                    },
-                )
+                if (!miuix) {
+                    SwitchItem(
+                        icon = painterResource(R.drawable.ic_tonality),
+                        title = "AMOLED 模式",
+                        subtitle = "深色主题下使用纯黑背景",
+                        checked = settings.amoled,
+                        onCheckedChange = { viewModel.updateSettings { s -> s.copy(amoled = it) } },
+                    )
+                }
                 SwitchItem(
                     icon = painterResource(R.drawable.ic_space_dashboard),
                     title = "悬浮分页底栏",
-                    subtitle = "开启时在底部悬浮显示搜索、目录和设置；关闭后改为通栏导航",
+                    subtitle = "可在胶囊上横向拖动切页；关闭后改为通栏导航",
                     checked = settings.showPaginator,
                     onCheckedChange = { viewModel.setShowPaginator(it) },
                 )
                 SwitchItem(
                     icon = painterResource(R.drawable.ic_lens_blur),
                     title = "液态玻璃底栏",
-                    subtitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        "为悬浮导航启用背景模糊与折射高光，两种设计风格均可用"
-                    } else {
-                        "需要 Android 13 及以上版本"
+                    subtitle = when {
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU -> "需要 Android 13 及以上版本"
+                        !settings.showPaginator -> "请先开启悬浮分页底栏"
+                        else -> "在高斯模糊基础上添加折射和高光；关闭后保留磨砂效果"
                     },
-                    enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+                    enabled = settings.showPaginator && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
                     checked = settings.liquidGlass,
                     onCheckedChange = { viewModel.setLiquidGlass(it) },
                 )
@@ -476,10 +475,12 @@ fun SettingsScreen(
             onReset = {
                 viewModel.updateSettings { s ->
                     s.copy(
-                        roleColors = ColorTupleDefaults.defaultRoles,
+                        roleColors = if (miuix) s.roleColors.copy(primary = ColorTupleDefaults.defaultRoles.primary)
+                        else ColorTupleDefaults.defaultRoles,
                         paletteStyle = PaletteStyle.TonalSpot,
-                        themeContrast = 0f,
-                        invertColors = false,
+                        themeContrast = if (miuix) s.themeContrast else 0f,
+                        invertColors = miuix && s.invertColors,
+                        dynamicColor = false,
                     )
                 }
             },
@@ -514,12 +515,13 @@ fun SettingsScreen(
 
     // ---- 排序方式 ----
     if (showSortDialog) {
+        val options = SearchSort.entries.map { it to stringResource(it.labelRes) }
         OptionsDialog(
             title = "排序方式",
-            options = listOf(true to "按名称", false to "按时间"),
-            selected = settings.sortByName,
-            onSelect = { byName ->
-                viewModel.updateSettings { s -> s.copy(sortByName = byName) }
+            options = options,
+            selected = settings.searchSort,
+            onSelect = { sort ->
+                viewModel.updateSettings { s -> s.copy(searchSort = sort) }
             },
             onDismiss = { showSortDialog = false },
         )
@@ -552,14 +554,12 @@ private fun filterLabelLabel(seconds: Int): String =
     FILTER_LABEL_OPTIONS.firstOrNull { it.first == seconds }?.second ?: "$seconds 秒"
 
 /** 配色方案卡片的副标题：说明当前外观来源（动态取色/预设/自定义）。 */
-private fun paletteSubtitle(settings: com.masgzy.anything.data.AppSettings, monet: Boolean): String {
+private fun paletteSubtitle(settings: com.masgzy.anything.data.AppSettings, monet: Boolean, miuix: Boolean): String {
     val presetName = ColorTupleDefaults.presets
-        .firstOrNull { it.second == settings.roleColors }?.first
+        .firstOrNull { if (miuix) it.second.primary == settings.roleColors.primary else it.second == settings.roleColors }?.first
     return when {
-        settings.dynamicColor && monet ->
-            "应用程序的主题将基于选择的颜色（当前为动态取色）"
-        presetName != null -> presetName
-        else -> "自定义角色配色 · ${styleLabel(settings.paletteStyle)}"
+        settings.dynamicColor && monet -> "当前使用壁纸颜色"
+        else -> "${presetName ?: if (miuix) "自定义主色" else "自定义角色配色"} · ${styleLabel(settings.paletteStyle)}"
     }
 }
 
@@ -827,8 +827,8 @@ private fun PaletteSheet(
     var expandedRole by remember { mutableStateOf<String?>(null) }
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
     val palette = uiPalette()
-    val selectedPresetName = ColorTupleDefaults.presets
-        .firstOrNull { it.second == roles }?.first
+    val selectedPresetName = if (dynamicColorOn) null else ColorTupleDefaults.presets
+        .firstOrNull { if (miuix) it.second.primary == roles.primary else it.second == roles }?.first
 
     AppSheet(onDismissRequest = onDismiss) {
         Column(
@@ -858,17 +858,19 @@ private fun PaletteSheet(
                     title = "调色板风格", subtitle = styleLabel(style),
                     enabled = !dynamicColorOn, onClick = onOpenStylePicker,
                 )
-                SwitchItem(
-                    icon = painterResource(R.drawable.ic_invert_colors),
-                    title = "反转颜色",
-                    subtitle = "反转 Material Design 3 的配色",
-                    checked = invertColors, enabled = !dynamicColorOn,
-                    onCheckedChange = onInvertColorsChange,
-                )
-                ContrastPreference(
-                    value = contrast, enabled = !dynamicColorOn,
-                    onValueChangeFinished = onContrastChange,
-                )
+                if (!miuix) {
+                    SwitchItem(
+                        icon = painterResource(R.drawable.ic_invert_colors),
+                        title = "反转颜色",
+                        subtitle = "反转 Material Design 3 的配色",
+                        checked = invertColors, enabled = !dynamicColorOn,
+                        onCheckedChange = onInvertColorsChange,
+                    )
+                    ContrastPreference(
+                        value = contrast, enabled = !dynamicColorOn,
+                        onValueChangeFinished = onContrastChange,
+                    )
+                }
             }
 
             // 简单变体
@@ -880,9 +882,9 @@ private fun PaletteSheet(
                         roles = presetRoles,
                         selected = selectedPresetName == name,
                         onClick = {
-                            roles = presetRoles
+                            roles = if (miuix) roles.copy(primary = presetRoles.primary) else presetRoles
                             expandedRole = null
-                            onSelectPreset(PalettePreset(name, presetRoles))
+                            onSelectPreset(PalettePreset(name, roles))
                         },
                     )
                 }
@@ -891,13 +893,13 @@ private fun PaletteSheet(
             SectionHeader("自定义颜色")
             if (miuix) {
                 AppText(
-                    "Miuix 使用主色生成配色；其余角色用于 Material Design 3。",
+                    "Miuix 根据主色和调色板风格生成整套配色。",
                     color = palette.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 8.dp),
                 )
             }
             GroupCard {
-                roleDefs.forEach { def ->
+                (if (miuix) roleDefs.take(1) else roleDefs).forEach { def ->
                     androidx.compose.runtime.key(def.key) {
                         RoleSection(
                             def = def,
@@ -922,7 +924,8 @@ private fun PaletteSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 AppTextButton(onClick = {
-                    roles = ColorTupleDefaults.defaultRoles
+                    roles = if (miuix) roles.copy(primary = ColorTupleDefaults.defaultRoles.primary)
+                    else ColorTupleDefaults.defaultRoles
                     expandedRole = null
                     onReset()
                 }) {
@@ -946,34 +949,24 @@ private fun ContrastPreference(
     var draft by remember(value) { mutableStateOf(value) }
     val icon = painterResource(R.drawable.ic_contrast)
     val displayValue = "%.2f".format(draft)
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
-        SliderPreference(
-            title = "对比度", summary = "用于 Material Design 3", valueText = displayValue,
-            value = draft, onValueChange = { draft = it }, valueRange = -1f..1f,
-            steps = 199, enabled = enabled,
-            startAction = { MiuixPreferenceIcon(icon, enabled) },
-            onValueChangeFinished = { onValueChangeFinished(draft) },
-        )
-    } else {
-        Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-            Column {
-                ListItem(
-                    headlineContent = { Text("对比度") },
-                    leadingContent = { Icon(icon, contentDescription = null) },
-                    trailingContent = { Text(displayValue) },
-                    modifier = Modifier.alpha(if (enabled) 1f else 0.38f),
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                )
-                Slider(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    valueRange = -1f..1f,
-                    steps = 199,
-                    enabled = enabled,
-                    onValueChangeFinished = { onValueChangeFinished(draft) },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                )
-            }
+    Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column {
+            ListItem(
+                headlineContent = { Text("对比度") },
+                leadingContent = { Icon(icon, contentDescription = null) },
+                trailingContent = { Text(displayValue) },
+                modifier = Modifier.alpha(if (enabled) 1f else 0.38f),
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            )
+            Slider(
+                value = draft,
+                onValueChange = { draft = it },
+                valueRange = -1f..1f,
+                steps = 199,
+                enabled = enabled,
+                onValueChangeFinished = { onValueChangeFinished(draft) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            )
         }
     }
 }
@@ -992,7 +985,8 @@ private fun PresetChip(
             showIndication = true, onClick = onClick,
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                PaletteSwatch(roles)
+                Box(Modifier.size(20.dp).background(Color(roles.primary), CircleShape)
+                    .border(1.dp, uiPalette().outlineVariant, CircleShape))
                 AppText(name, color = if (selected) MiuixTheme.colorScheme.primary else Color.Unspecified)
                 if (selected) MiuixIcon(painterResource(R.drawable.ic_check), contentDescription = null, modifier = Modifier.size(16.dp))
             }

@@ -159,7 +159,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             setAutoScanOnEnter(next.autoScanOnEnter)
             setScanAndroidData(next.scanAndroidData)
             setFilterLabelSeconds(next.filterLabelSeconds)
-            setSortByName(next.sortByName)
+            setSearchSort(next.searchSort)
             setShowPaginator(next.showPaginator)
             setLiquidGlass(next.liquidGlass)
             setIndexScope(next.indexScope)

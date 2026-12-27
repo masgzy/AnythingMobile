@@ -14,7 +14,6 @@ import androidx.compose.material3.DockedSearchBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.SearchBarDefaults
@@ -94,8 +93,8 @@ internal fun SearchTopBar(
         )
     } else {
         Column(Modifier.fillMaxWidth()) {
-            LargeTopAppBar(
-                title = { Text("搜索") },
+            AppTopBar(
+                title = "搜索",
                 actions = { SearchIconAction(R.drawable.ic_help, "搜索语法教程", help) },
             )
             DockedSearchBar(

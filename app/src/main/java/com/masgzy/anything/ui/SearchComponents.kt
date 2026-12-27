@@ -7,7 +7,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -20,8 +19,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -50,6 +49,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.masgzy.anything.R
 import com.masgzy.anything.data.DesignStyle
+import com.masgzy.anything.data.SearchSort
 import com.masgzy.anything.data.UiHit
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
@@ -124,9 +124,9 @@ internal fun searchCaptionStyle() = if (LocalUiMode.current == DesignStyle.MIUIX
 } else MaterialTheme.typography.labelSmall
 
 @Composable
-internal fun EmptyHint(text: String) {
+internal fun EmptyHint(text: String, modifier: Modifier = Modifier) {
     Column(
-        Modifier.fillMaxSize().padding(24.dp),
+        modifier.fillMaxSize().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
     ) {
@@ -262,31 +262,30 @@ internal fun SearchFilterBar(
     options: List<FileCategory>,
     expanded: Boolean,
     labelsShown: Boolean,
-    sortLabel: String,
-    showSortLabel: Boolean,
+    sort: SearchSort,
     onToggleExpand: () -> Unit,
     onSelect: (FileCategory) -> Unit,
-    onToggleSort: () -> Unit,
+    onSortSelect: (SearchSort) -> Unit,
 ) {
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val palette = uiPalette()
+    val background = palette.surfaceContainer.copy(alpha = 0.96f)
+    val hasCategories = options.isNotEmpty()
+    val rowWidth = if (hasCategories) Modifier.fillMaxWidth() else Modifier
+    val containerModifier = modifier.then(rowWidth).padding(horizontal = 12.dp, vertical = 4.dp)
     val content: @Composable ColumnScope.() -> Unit = {
         Row(
-            Modifier.fillMaxWidth(),
+            rowWidth,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            FilterControl(FileCategory.ALL, current.isAll, labelsShown, onToggleExpand)
-            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                if (showSortLabel) AppText(sortLabel, color = uiPalette().onSurfaceVariant, style = searchCaptionStyle())
+            if (hasCategories) {
+                FilterControl(FileCategory.ALL, current.isAll, labelsShown, onToggleExpand)
+                Spacer(Modifier.weight(1f))
             }
-            if (miuix) SearchIconAction(R.drawable.ic_filter_list, sortLabel, onToggleSort)
-            else AssistChip(
-                onClick = onToggleSort,
-                label = { Text("排序") },
-                leadingIcon = { Icon(painterResource(R.drawable.ic_filter_list), null, Modifier.size(18.dp)) },
-            )
+            SearchSortMenu(sort, onSortSelect)
         }
-        AnimatedVisibility(visible = expanded, enter = expandVertically(), exit = shrinkVertically()) {
+        AnimatedVisibility(visible = hasCategories && expanded, enter = expandVertically(), exit = shrinkVertically()) {
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -297,10 +296,20 @@ internal fun SearchFilterBar(
         }
     }
     if (miuix) {
-        MiuixCard(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp), content = content)
+        MiuixCard(
+            modifier = containerModifier,
+            colors = MiuixCardDefaults.defaultColors(background, palette.onSurface),
+            insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            content = content,
+        )
     } else {
-        Surface(modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 2.dp), content = content)
+        Surface(
+            modifier = containerModifier,
+            shape = RoundedCornerShape(24.dp),
+            color = background,
+            contentColor = palette.onSurface,
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), content = content)
         }
     }
 }

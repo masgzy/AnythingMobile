@@ -29,13 +29,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -48,6 +51,7 @@ import com.masgzy.anything.AppViewModel
 import com.masgzy.anything.StoragePermissions
 import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.ScanPhase
+import com.masgzy.anything.data.SearchSort
 import com.masgzy.anything.data.UiHit
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
@@ -141,6 +145,7 @@ fun SearchScreen(
     BackHandler(enabled = inSelectMode) { selected = emptySet() }
 
     AppScaffold(
+            drawBehindBottomNavigation = true,
             topBar = {
                 // 顶栏切换带淡入淡出，避免生硬跳变
                 AnimatedContent(
@@ -203,53 +208,61 @@ fun SearchScreen(
                         )
                     }
 
-                    val hasFilter = pagerState.currentPage != 2 && repoState.phase != ScanPhase.FIRST_BUILD
-                    HorizontalPager(state = pagerState, modifier = Modifier.weight(1f)) { page ->
-                        val filter = when (page) {
-                            0 -> nameFilter
-                            1 -> officeFilter
-                            else -> FileCategory.ALL
-                        }
-                        HitListPage(
-                            page = page,
-                            hits = repoState.hits,
-                            query = repoState.query,
-                            sortByName = settings.sortByName,
-                            filter = filter,
-                            bottomPadding = if (hasFilter) 0.dp else LocalFloatingBarPadding.current,
-                            realTotal = when (page) {
-                                0 -> repoState.totalFiles
-                                1 -> repoState.totalContent
-                                else -> repoState.totalDirs
-                            },
-                            selected = selected,
-                            onItemClick = { hit ->
-                                if (inSelectMode) {
+                    val showResultControls = repoState.phase != ScanPhase.FIRST_BUILD
+                    val barPadding = LocalFloatingBarPadding.current
+                    var filterHeightPx by remember(showResultControls) { mutableIntStateOf(0) }
+                    val filterPadding = with(LocalDensity.current) { filterHeightPx.toDp() }
+                    // 列表可滚动至浮层和底栏后方供玻璃采样，尾部仍可完整滚出。
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
+                            val filter = when (page) {
+                                0 -> nameFilter
+                                1 -> officeFilter
+                                else -> FileCategory.ALL
+                            }
+                            HitListPage(
+                                page = page,
+                                hits = repoState.hits,
+                                query = repoState.query,
+                                sort = settings.searchSort,
+                                filter = filter,
+                                bottomPadding = barPadding + filterPadding,
+                                realTotal = when (page) {
+                                    0 -> repoState.totalFiles
+                                    1 -> repoState.totalContent
+                                    else -> repoState.totalDirs
+                                },
+                                selected = selected,
+                                onItemClick = { hit ->
+                                    if (inSelectMode) {
+                                        selected = toggleSelect(selected, hit.path)
+                                    } else detailHit = hit
+                                },
+                                onItemLongClick = { hit ->
                                     selected = toggleSelect(selected, hit.path)
-                                } else detailHit = hit
-                            },
-                            onItemLongClick = { hit ->
-                                selected = toggleSelect(selected, hit.path)
-                            },
-                        )
-                    }
-                    // 筛选独占布局空间，不再遮挡最后几条搜索结果。
-                    if (hasFilter) {
-                        FilterPanel(
-                            page = pagerState.currentPage,
-                            current = if (pagerState.currentPage == 0) nameFilter else officeFilter,
-                            expanded = filterExpanded,
-                            onToggleExpand = { filterExpanded = !filterExpanded },
-                            onSelect = { c ->
-                                if (pagerState.currentPage == 0) nameFilter = c else officeFilter = c
-                            },
-                            modifier = Modifier.padding(bottom = LocalFloatingBarPadding.current),
-                            labelSeconds = settings.filterLabelSeconds,
-                            sortLabel = if (settings.sortByName) "已按名称排序" else "已按时间排序",
-                            onToggleSort = {
-                                viewModel.updateSettings { s -> s.copy(sortByName = !s.sortByName) }
-                            },
-                        )
+                                },
+                            )
+                        }
+                        if (showResultControls) {
+                            FilterPanel(
+                                page = pagerState.currentPage,
+                                current = if (pagerState.currentPage == 0) nameFilter else officeFilter,
+                                expanded = filterExpanded,
+                                onToggleExpand = { filterExpanded = !filterExpanded },
+                                onSelect = { c ->
+                                    if (pagerState.currentPage == 0) nameFilter = c else officeFilter = c
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = barPadding)
+                                    .onSizeChanged { filterHeightPx = it.height },
+                                labelSeconds = settings.filterLabelSeconds,
+                                sort = settings.searchSort,
+                                onSortSelect = { sort ->
+                                    viewModel.updateSettings { it.copy(searchSort = sort) }
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -309,7 +322,7 @@ private fun HitListPage(
     page: Int,
     hits: List<UiHit>,
     query: String,
-    sortByName: Boolean,
+    sort: SearchSort,
     filter: FileCategory,
     bottomPadding: Dp,
     /** 该页签的真实命中总数（引擎全量统计，不受返回上限影响）。 */
@@ -318,7 +331,7 @@ private fun HitListPage(
     onItemClick: (UiHit) -> Unit,
     onItemLongClick: (UiHit) -> Unit,
 ) {
-    val visible = remember(hits, sortByName, page, filter) {
+    val visible = remember(hits, sort, page, filter) {
         val filtered = when (page) {
             0 -> hits.filter {
                 it.matched == "name" && !it.isFolder &&
@@ -329,18 +342,15 @@ private fun HitListPage(
             }
             else -> hits.filter { it.isFolder }
         }
-        if (sortByName) {
-            filtered.sortedWith(compareBy({ it.name.length }, { it.name.lowercase() }))
-        } else {
-            filtered.sortedByDescending { it.mtime }
-        }
+        sort.sort(filtered)
     }
 
     when {
         query.isBlank() -> EmptyHint(
-            if (page == 1) "请输入查找关键字" else "请在上方搜索栏中输入搜索内容"
+            if (page == 1) "请输入查找关键字" else "请在上方搜索栏中输入搜索内容",
+            Modifier.padding(bottom = bottomPadding),
         )
-        visible.isEmpty() -> EmptyHint("未找到匹配结果")
+        visible.isEmpty() -> EmptyHint("未找到匹配结果", Modifier.padding(bottom = bottomPadding))
         else -> LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = bottomPadding, top = 8.dp),
@@ -392,24 +402,14 @@ private fun FilterPanel(
     onSelect: (FileCategory) -> Unit,
     modifier: Modifier = Modifier,
     labelSeconds: Int,
-    sortLabel: String,
-    onToggleSort: () -> Unit,
+    sort: SearchSort,
+    onSortSelect: (SearchSort) -> Unit,
 ) {
-    val options = if (page == 0) {
-        listOf(FileCategory.VIDEO, FileCategory.AUDIO, FileCategory.IMAGE, FileCategory.DOC)
-    } else {
+    val options = when (page) {
+        0 -> listOf(FileCategory.VIDEO, FileCategory.AUDIO, FileCategory.IMAGE, FileCategory.DOC)
         // 顺序还原原版 office 页：Excel / PPT / Word
-        listOf(FileCategory.EXCEL, FileCategory.PPT, FileCategory.WORD)
-    }
-
-    var sortTick by remember { mutableStateOf(0) }
-    var showSortLabel by remember { mutableStateOf(false) }
-    LaunchedEffect(sortTick) {
-        if (sortTick > 0) {
-            showSortLabel = true
-            delay(1400)
-            showSortLabel = false
-        }
+        1 -> listOf(FileCategory.EXCEL, FileCategory.PPT, FileCategory.WORD)
+        else -> emptyList()
     }
 
     // 标签自动显隐：展开即显示（常驻除外）→ 超时消失；labelTick 变化=点击重显+重置计时
@@ -438,8 +438,7 @@ private fun FilterPanel(
         options = options,
         expanded = expanded,
         labelsShown = labelsShown,
-        sortLabel = sortLabel,
-        showSortLabel = showSortLabel,
+        sort = sort,
         onToggleExpand = {
             if (!current.isAll) onSelect(FileCategory.ALL)
             onToggleExpand()
@@ -448,10 +447,7 @@ private fun FilterPanel(
             labelTick++
             onSelect(if (current == option) FileCategory.ALL else option)
         },
-        onToggleSort = {
-            onToggleSort()
-            sortTick++
-        },
+        onSortSelect = onSortSelect,
     )
 }
 

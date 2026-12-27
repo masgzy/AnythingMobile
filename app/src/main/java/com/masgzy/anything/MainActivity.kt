@@ -36,9 +36,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.masgzy.anything.crash.CrashReporter
@@ -67,8 +65,7 @@ import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
  * （右侧滑入 / 反向滑出），打开时底栏随之下沉隐藏，返回键语义与栈一致；
  * 引导页仅在首启出现，完成后进入搜索 tab。
  *
- * 液态玻璃（NPatch FloatingGlassBottomBar 同款）：设置开启且 Android 13+ 时，
- * 内容层经 layerBackdrop 逐帧录制，底栏 LiquidGlass 模式采样折射；
+ * Android 13+ 悬浮底栏经 layerBackdrop 采样页面内容，通过设置在高斯模糊和液态玻璃间切换；
  * 内容延伸到底栏之下（玻璃取样需要），滚动列表尾部经
  * [LocalFloatingBarPadding] 实测预留（照 NPatch 动态测量方案）。
  *
@@ -167,7 +164,7 @@ private fun Root(
 }
 
 /**
- * 主壳：三页 HorizontalPager + 悬浮底栏 + 液态玻璃 backdrop 录制。
+ * 主壳：三页 HorizontalPager + 悬浮底栏 + 磨砂/玻璃 backdrop 录制。
  *
  * 层次（与 NPatch MainScreen 同构）：
  *   Box(表面底色)
@@ -196,21 +193,17 @@ private fun MainShell(
         derivedStateOf { pagerState.settledPage }
     }
 
-    // 液态玻璃门控：与 NPatch 一致，AGSL 折射 shader 需要 Android 13（Tiramisu）
-    // 两种设计风格下均可用（MD3 / Miuix），取样底色随当前风格色板
-    val glass = settings.liquidGlass &&
-        settings.showPaginator &&
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-    // 页面层录制（玻璃取样源）：surface 打底避免透明区域穿透到窗口
+    val canSampleBackdrop = settings.showPaginator && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val glass = settings.liquidGlass && canSampleBackdrop
+    // 普通磨砂与液态玻璃共用取样源，贴底导航和旧系统不录制内容。
     val surface = uiPalette().surface
-    val backdrop = if (glass) {
+    val backdrop = if (canSampleBackdrop) {
         rememberLayerBackdrop { drawRect(surface); drawContent() }
     } else {
         null
     }
 
     // —— 底栏占位实测（NPatch dynamicFloatingBottomBarPadding 同款）——
-    val density = LocalDensity.current
     val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     var barPadding by remember { mutableStateOf(88.dp + navInset) }
     val onBarHeight: (androidx.compose.ui.unit.Dp) -> Unit = { barPadding = it }
@@ -305,7 +298,7 @@ private fun MainShell(
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
             FloatingBottomBar(
-                selected = pagerState.currentPage,
+                selected = settledPage,
                 onSelect = { index ->
                     scope.launch { pagerState.animateScrollToPage(index) }
                 },
