@@ -7,22 +7,23 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import com.masgzy.anything.data.DesignStyle
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.theme.MochiDefaults
 
 /**
  * 当前生效的设计风格（参照 KernelSU 的 LocalUiMode 同款机制）：
  * AnythingTheme 按 AppSettings.designStyle provide，组件层读取后
- * 在 Material Design 3 与 Miuix（HyperOS 风格）之间派发。
+ * 在 Material Design 3、Miuix 和 Mochi 之间派发。
  */
 val LocalUiMode = staticCompositionLocalOf { DesignStyle.MATERIAL }
 
 /**
- * 双风格共用的色角色集合（M3 色角色命名）。
+ * 三种风格共用的色角色集合（M3 色角色命名）。
  *
- * 共享绘制内容的色源：MD3 模式从 MaterialTheme.colorScheme
+ * 共享绘制内容的色源：MD3 和 Mochi 模式从 MaterialTheme.colorScheme
  * （material-kolor 调色引擎）取色；Miuix 模式从 MiuixTheme.colorScheme
  * （miuix ThemeController 生成的 HyperOS 色板）取色。两者主色种子
  * （用户自定义主色 / 动态取色）与调色板风格共享同一套设置，
- * 因此图标、玻璃效果、文件类型徽章等应用专属内容在两种风格下
+ * 因此图标、玻璃效果、文件类型徽章等应用专属内容在各风格下
  * 都保持一致的强调色语义。原生控件直接读取各自的主题。
  */
 @Immutable
@@ -55,7 +56,7 @@ data class UiPalette(
     val onErrorContainer: Color,
 )
 
-/** 按当前设计风格解析色板（MD3 = material-kolor 方案；Miuix = HyperOS 色板）。 */
+/** MD3 与 Mochi 使用相同角色色；Miuix 使用 HyperOS 色板。 */
 @Composable
 fun uiPalette(): UiPalette = if (LocalUiMode.current == DesignStyle.MIUIX) {
     MiuixTheme.colorScheme.let { m ->
@@ -87,10 +88,13 @@ fun uiPalette(): UiPalette = if (LocalUiMode.current == DesignStyle.MIUIX) {
     }
 } else {
     MaterialTheme.colorScheme.let { c ->
+        // 浅色下麻薯原生分组使用白卡片，画布要与之拉开层次；深色沿用背景（含 AMOLED）。
+        val mochi = LocalUiMode.current == DesignStyle.MOCHI
+        val canvas = if (mochi) MochiDefaults.groupedBackground() else c.surface
         UiPalette(
-            background = c.background,
+            background = if (mochi) canvas else c.background,
             onBackground = c.onBackground,
-            surface = c.surface,
+            surface = canvas,
             onSurface = c.onSurface,
             surfaceContainer = c.surfaceContainer,
             surfaceContainerHigh = c.surfaceContainerHigh,

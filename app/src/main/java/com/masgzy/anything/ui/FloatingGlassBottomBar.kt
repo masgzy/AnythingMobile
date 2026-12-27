@@ -87,7 +87,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import com.masgzy.anything.data.AppSettings
 import com.masgzy.anything.ui.liquid.CompatGlassSource
 import com.masgzy.anything.ui.liquid.GlassMotion
 import com.masgzy.anything.ui.liquid.InnerShadow
@@ -139,23 +138,6 @@ object FloatingBottomBarDefaults {
         contentColor = contentColor,
         activeContentColor = activeContentColor
     )
-}
-
-internal enum class FloatingBottomBarMode(val usesAgsl: Boolean) {
-    LiquidGlass(true),
-    Blur(true),
-    CompatGlass(false),
-    None(false);
-
-    companion object {
-        fun resolve(settings: AppSettings, sdk: Int): FloatingBottomBarMode = when {
-            !settings.showPaginator -> None
-            settings.liquidGlass && (settings.disableAgsl || sdk < Build.VERSION_CODES.TIRAMISU) -> CompatGlass
-            settings.liquidGlass -> LiquidGlass
-            sdk >= Build.VERSION_CODES.TIRAMISU -> Blur
-            else -> None
-        }
-    }
 }
 
 private fun indicatorSpecular(): Highlight = Highlight(

@@ -1,5 +1,6 @@
 package com.masgzy.anything.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -18,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -27,12 +29,15 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.masgzy.anything.R
 import com.masgzy.anything.data.DesignStyle
-import com.masgzy.anything.ui.liquid.CompatGlassSource
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
+import kotlinx.collections.immutable.toImmutableList
 import top.yukonga.miuix.kmp.basic.NavigationBar as MiuixNavigationBar
 import top.yukonga.miuix.kmp.basic.NavigationBarItem as MiuixNavigationBarItem
-import top.yukonga.miuix.kmp.blur.Backdrop
+import ui.feice.mochi.basic.MochiTabBar
+import ui.feice.mochi.basic.MochiTabBarDefaults
+import ui.feice.mochi.basic.MochiTabItem
+import ui.feice.mochi.theme.MochiGlassDefaults
 
 /** 底栏三个入口（图标 + 标签）。 */
 data class BottomBarItem(val label: String, val iconRes: Int)
@@ -54,15 +59,12 @@ val LocalFloatingBarPadding = staticCompositionLocalOf { 88.dp }
 
 /**
  * 分页底栏（搜索 / 目录 / 设置三页切换）。
- * 悬浮时共用可拖拽胶囊：普通模式用高斯模糊，液态玻璃另加折射与高光。
- * 无法取样时仍保留同款实色胶囊；只有贴底形态使用设计体系的原生导航栏。
+ * Mochi 使用自己的弹性标签栏；显式禁用 AGSL 或设备无法渲染时共用兼容玻璃。
  *
  * @param selected 当前选中 tab（0 搜索 / 1 目录 / 2 设置）
  * @param onSelect 切换回调
- * @param floating true=悬浮胶囊（NPatch 底栏）；false=通栏贴底
- * @param mode 当前系统和设置对应的渲染模式。
- * @param backdrop AGSL 的页面录制层（API 33+）。
- * @param compatSource 无 AGSL 时独立的页面录制层。
+ * @param floating true=悬浮胶囊；false=通栏贴底
+ * @param layers 当前系统和设置对应的渲染模式与页面录制层。
  * @param onBarHeight 实测总占位高度回调（含 inset 与呼吸空隙，供 LocalFloatingBarPadding）
  */
 @Composable
@@ -70,9 +72,7 @@ internal fun FloatingBottomBar(
     selected: Int,
     onSelect: (Int) -> Unit,
     floating: Boolean,
-    mode: FloatingBottomBarMode,
-    backdrop: Backdrop?,
-    compatSource: CompatGlassSource?,
+    layers: BottomBarLayers,
     modifier: Modifier = Modifier,
     onBarHeight: (Dp) -> Unit = {},
 ) {
@@ -81,10 +81,31 @@ internal fun FloatingBottomBar(
         onBarHeight(with(density) { it.height.toDp() } + 8.dp)
     }
 
-    if (floating) {
+    val controlsInsets = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+        .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+    if (LocalUiMode.current == DesignStyle.MOCHI && layers.mode != FloatingBottomBarMode.CompatGlass) {
         val p = uiPalette()
-        val controlsInsets = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
-            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+        val colors = MochiTabBarDefaults.colors(
+            selectedContent = p.primary,
+            content = if (layers.mochi != null) p.onSurface else p.onSurfaceVariant,
+        )
+        // 贴底时让整块背景延伸到系统导航区，而不是在胶囊下面再垫一张卡片。
+        val placement = if (floating) {
+            Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+        } else Modifier.background(p.surfaceContainer)
+        MochiTabBar(
+            selectedIndex = selected,
+            onSelect = onSelect,
+            items = mochiTabs,
+            modifier = modifier.then(reportBarHeight).then(placement),
+            windowInsets = controlsInsets,
+            colors = if (floating) colors else colors.copy(container = p.surfaceContainer, shadow = Color.Transparent),
+            behavior = MochiTabBarDefaults.behavior(itemWidth = if (floating) 92.dp else 144.dp),
+            material = if (layers.mochi != null) MochiGlassDefaults.Regular else null,
+            backdrop = layers.mochi,
+        )
+    } else if (floating) {
+        val p = uiPalette()
         Box(
             modifier
                 .fillMaxWidth()
@@ -98,9 +119,9 @@ internal fun FloatingBottomBar(
                 items = BOTTOM_BAR_ITEMS,
                 selectedIndex = { selected },
                 onSelected = onSelect,
-                backdrop = backdrop,
-                mode = mode,
-                compatSource = compatSource,
+                backdrop = layers.backdrop,
+                mode = layers.mode,
+                compatSource = layers.compat,
                 colors = FloatingBottomBarColors(
                     containerColor = p.surfaceContainer,
                     indicatorColor = p.primary,
@@ -146,4 +167,12 @@ internal fun FloatingBottomBar(
             }
         }
     }
+}
+
+private val mochiTabs by lazy {
+    BOTTOM_BAR_ITEMS.map { item ->
+        MochiTabItem(item.label) { tint ->
+            MochiPageIcon(item.iconRes, tint = tint)
+        }
+    }.toImmutableList()
 }

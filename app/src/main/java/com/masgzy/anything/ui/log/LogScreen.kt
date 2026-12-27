@@ -42,15 +42,23 @@ import com.masgzy.anything.ui.AppIconButton
 import com.masgzy.anything.ui.AppScaffold
 import com.masgzy.anything.ui.AppText
 import com.masgzy.anything.ui.AppTopBar
+import com.masgzy.anything.ui.MochiPageIcon
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.collections.immutable.toImmutableList
 import top.yukonga.miuix.kmp.basic.HorizontalDivider as MiuixDivider
 import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
 import top.yukonga.miuix.kmp.basic.TabRow as MiuixTabRow
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.basic.MochiEmptyState
+import ui.feice.mochi.basic.MochiSegmentedControl
+import ui.feice.mochi.list.MochiListStatusChip
+import ui.feice.mochi.list.mochiListSection
+import ui.feice.mochi.list.rows
+import ui.feice.mochi.theme.MochiTheme
 
 private val severityFilters = listOf(
     -1 to "全部",
@@ -59,7 +67,7 @@ private val severityFilters = listOf(
     AppLogger.INFO to "Info",
     AppLogger.DEBUG to "Debug",
 )
-private val severityLabels = severityFilters.map { it.second }
+private val severityLabels = severityFilters.map { it.second }.toImmutableList()
 
 /** 查看日志快照，按最低等级筛选，支持清空和导出。 */
 @Composable
@@ -69,6 +77,7 @@ fun LogScreen(onBack: () -> Unit) {
     var filter by remember { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
     val colors = uiPalette()
 
     LaunchedEffect(filter) {
@@ -78,6 +87,7 @@ fun LogScreen(onBack: () -> Unit) {
     }
 
     AppScaffold(
+        containerColor = if (mochi) colors.background else colors.surface,
         topBar = {
             AppTopBar(
                 title = "调试日志（${entries.size} 条）",
@@ -99,7 +109,12 @@ fun LogScreen(onBack: () -> Unit) {
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            if (miuix) {
+            if (mochi) {
+                MochiSegmentedControl(
+                    selectedIndex = filter, onSelect = { filter = it }, items = severityLabels,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                )
+            } else if (miuix) {
                 MiuixTabRow(tabs = severityLabels, selectedTabIndex = filter, onTabSelected = { filter = it })
             } else {
                 Row(
@@ -114,12 +129,26 @@ fun LogScreen(onBack: () -> Unit) {
 
             if (entries.isEmpty()) {
                 Box(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
-                    AppText(
-                        "暂无日志\n索引/搜索操作后这里会记录运行轨迹",
-                        style = if (miuix) MiuixTheme.textStyles.body2 else MaterialTheme.typography.bodyMedium,
-                        color = colors.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                    )
+                    if (mochi) {
+                        MochiEmptyState(title = "暂无日志", message = "索引/搜索操作后这里会记录运行轨迹")
+                    } else {
+                        AppText(
+                            "暂无日志\n索引/搜索操作后这里会记录运行轨迹",
+                            style = if (miuix) MiuixTheme.textStyles.body2 else MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            } else if (mochi) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                ) {
+                    mochiListSection(key = "log") {
+                        rows(entries) { entry -> LogEntryContent(entry, miuix) }
+                    }
                 }
             } else {
                 LazyColumn(
@@ -152,8 +181,11 @@ fun LogScreen(onBack: () -> Unit) {
 @Composable
 private fun LogAction(icon: Int, description: String, miuix: Boolean, onClick: () -> Unit) {
     AppIconButton(onClick = onClick) {
-        val painter = painterResource(icon)
-        if (miuix) MiuixIcon(painter, description) else Icon(painter, description)
+        when {
+            LocalUiMode.current == DesignStyle.MOCHI -> MochiPageIcon(icon, description)
+            miuix -> MiuixIcon(painterResource(icon), description)
+            else -> Icon(painterResource(icon), description)
+        }
     }
 }
 
@@ -174,8 +206,17 @@ private fun LogEntryContent(entry: Entry, miuix: Boolean) {
         else -> "E"
     }
     val time = remember(entry.time) { SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date(entry.time)) }
-    val heading = if (miuix) MiuixTheme.textStyles.footnote2 else MaterialTheme.typography.labelSmall
-    val body = if (miuix) MiuixTheme.textStyles.body2 else MaterialTheme.typography.bodySmall
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
+    val heading = when {
+        mochi -> MochiTheme.textStyles.labelMedium
+        miuix -> MiuixTheme.textStyles.footnote2
+        else -> MaterialTheme.typography.labelSmall
+    }
+    val body = when {
+        mochi -> MochiTheme.textStyles.footnote
+        miuix -> MiuixTheme.textStyles.body2
+        else -> MaterialTheme.typography.bodySmall
+    }
     Column(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -183,7 +224,9 @@ private fun LogEntryContent(entry: Entry, miuix: Boolean) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AppText(time, style = heading, fontFamily = FontFamily.Monospace, color = p.onSurfaceVariant)
             AppText(entry.tag, style = heading, fontFamily = FontFamily.Monospace, color = p.onSurfaceVariant, modifier = Modifier.weight(1f))
-            if (miuix) {
+            if (mochi) {
+                MochiListStatusChip(level, containerColor = levelColor.copy(alpha = 0.12f), contentColor = levelColor)
+            } else if (miuix) {
                 AppText(level, style = MiuixTheme.textStyles.footnote1, color = levelColor)
             } else {
                 Surface(shape = MaterialTheme.shapes.small, color = levelColor.copy(alpha = 0.12f), contentColor = levelColor) {

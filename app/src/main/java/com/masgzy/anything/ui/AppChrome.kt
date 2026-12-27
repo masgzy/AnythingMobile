@@ -35,9 +35,11 @@ import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
 import top.yukonga.miuix.kmp.basic.RadioButton
 import top.yukonga.miuix.kmp.window.WindowDialog
+import ui.feice.mochi.basic.MochiSwitch
+import ui.feice.mochi.navigation.MochiTitleBar
 
 /**
- * 共用页面槽位，分别交给 Material 3 和 Miuix 的原生骨架与控件。
+ * 共用页面槽位。Mochi 与 MD3 共享 Scaffold 的安全区计算，顶栏由各自的组件绘制。
  */
 
 /** 页面骨架：M3 Scaffold 与 Miuix Scaffold 派发（两者 content 语义一致）。 */
@@ -76,7 +78,7 @@ fun AppScaffold(
     }
 }
 
-/** 两种风格都使用单行顶栏，让标题、返回键和操作同排。 */
+/** 单行顶栏，让标题、返回键和操作同排。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppTopBar(
@@ -86,7 +88,15 @@ fun AppTopBar(
     actions: @Composable () -> Unit = {},
 ) {
     val p = uiPalette()
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiTitleBar(
+            title = title,
+            modifier = modifier,
+            navigationIcon = navigationIcon,
+            actions = { actions() },
+            background = p.surface,
+        )
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         top.yukonga.miuix.kmp.basic.SmallTopAppBar(
             title = title,
             modifier = modifier,
@@ -112,7 +122,7 @@ fun AppTopBar(
     }
 }
 
-/** 开关：M3 Switch 与 miuix Switch（自带 HyperOS 触感反馈）派发。 */
+/** 保留各设计库的拖动、弹簧和触觉反馈。 */
 @Composable
 fun AppSwitch(
     checked: Boolean,
@@ -120,7 +130,9 @@ fun AppSwitch(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiSwitch(checked, onCheckedChange, modifier, enabled)
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         top.yukonga.miuix.kmp.basic.Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,

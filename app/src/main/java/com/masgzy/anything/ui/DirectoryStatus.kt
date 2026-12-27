@@ -20,6 +20,7 @@ import top.yukonga.miuix.kmp.basic.LinearProgressIndicator as MiuixProgressIndic
 import top.yukonga.miuix.kmp.basic.Text as MiuixText
 import top.yukonga.miuix.kmp.basic.TextButton as MiuixTextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.basic.MochiTaskProgressCard
 
 @Composable
 internal fun DirectoryIndexStatus(stats: IndexStats?, scanning: Boolean) {
@@ -57,6 +58,12 @@ internal fun DirectoryIndexStatus(stats: IndexStats?, scanning: Boolean) {
 internal fun DirectoryScanProgress(statusText: String, scanned: Long, firstBuild: Boolean, onCancel: () -> Unit) {
     val title = if (firstBuild) "正在建立索引" else "正在更新索引"
     val count = "已处理 $scanned 个文件"
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiTaskProgressCard(title = title, progress = null, status = statusText, rate = count) {
+            AppTextButton(onClick = onCancel) { AppText("取消") }
+        }
+        return
+    }
     val summary = if (statusText.isBlank()) count else "$statusText · $count"
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
     DirectoryCard {

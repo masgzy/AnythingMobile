@@ -15,7 +15,7 @@ import org.junit.runner.RunWith
  *
  * 只验证最硬的一条线：真实 Android 系统上 MainActivity 走完
  * onCreate -> onStart -> onResume 且不崩 —— 覆盖崩溃监听安装、
- * ViewModel 构造、Go 引擎 JNI 加载（libgojni.so）这三件
+ * ViewModel 构造、Rust 引擎 JNI 加载这三件
  * JVM 单测永远碰不到的事。
  *
  * 刻意不做 UI 断言：首次启动路由在 WelcomeScreen / SearchScreen
@@ -26,13 +26,14 @@ import org.junit.runner.RunWith
 class AppLaunchTest {
 
     @Test
-    fun mainActivity_resumed_withoutCrash_inBothStyles() {
+    fun mainActivity_resumed_withoutCrash_inAllStyles() {
         val target = InstrumentationRegistry.getInstrumentation().targetContext
         val settings = SettingsRepository(target)
         val original = settings.load()
         try {
             for (style in DesignStyle.entries) {
                 settings.setDesignStyle(style)
+                assertEquals(style, SettingsRepository(target).load().designStyle)
                 for (welcomeSeen in listOf(false, true)) {
                     settings.setWelcomeSeen(welcomeSeen)
                     ActivityScenario.launch(MainActivity::class.java).use { scenario ->

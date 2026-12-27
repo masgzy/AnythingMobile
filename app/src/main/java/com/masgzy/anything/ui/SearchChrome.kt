@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DockedSearchBar
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -27,6 +29,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
@@ -36,6 +39,8 @@ import androidx.compose.ui.unit.dp
 import com.masgzy.anything.R
 import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.ui.theme.LocalUiMode
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.ButtonDefaults as MiuixButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
 import top.yukonga.miuix.kmp.basic.IconButton as MiuixIconButton
@@ -45,6 +50,13 @@ import top.yukonga.miuix.kmp.basic.TabRow as MiuixTabRow
 import top.yukonga.miuix.kmp.basic.TextButton as MiuixTextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.window.WindowDialog
+import ui.feice.mochi.basic.MochiButtonDefaults
+import ui.feice.mochi.basic.MochiConfirmationDialog
+import ui.feice.mochi.basic.MochiDialogAction
+import ui.feice.mochi.basic.MochiDialogActionRole
+import ui.feice.mochi.basic.MochiIconButton
+import ui.feice.mochi.basic.MochiSearchBar
+import ui.feice.mochi.basic.MochiTabRow
 
 /** Results are persistent pager pages, not a duplicate overlay inside the input. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -97,8 +109,19 @@ internal fun SearchTopBar(
                 title = "搜索",
                 actions = { SearchIconAction(R.drawable.ic_help, "搜索语法教程", help) },
             )
-            DockedSearchBar(
-                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+            val field = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+            if (LocalUiMode.current == DesignStyle.MOCHI) {
+                MochiSearchBar(
+                    query = query,
+                    onQueryChange = onQueryChange,
+                    modifier = field,
+                    placeholder = "请输入查询关键词",
+                    onSearch = submit,
+                    onCancel = { submit("") },
+                    height = MochiButtonDefaults.BarItemSize,
+                )
+            } else DockedSearchBar(
+                modifier = field,
                 inputField = {
                     SearchBarDefaults.InputField(
                         query = query,
@@ -125,8 +148,15 @@ internal fun SearchTopBar(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun SearchTabs(selected: Int, onSelect: (Int) -> Unit) {
-    val tabs = listOf("文件名", "Office 正文", "目录名")
+internal fun SearchTabs(state: PagerState) {
+    val tabs = remember { persistentListOf("文件名", "Office 正文", "目录名") }
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiTabRow(state = state, tabs = tabs)
+        return
+    }
+    val selected = state.currentPage
+    val scope = rememberCoroutineScope()
+    val onSelect: (Int) -> Unit = { index -> scope.launch { state.animateScrollToPage(index) } }
     if (LocalUiMode.current == DesignStyle.MIUIX) {
         MiuixTabRow(
             tabs = tabs,
@@ -149,7 +179,11 @@ internal fun SearchTabs(selected: Int, onSelect: (Int) -> Unit) {
 
 @Composable
 internal fun SearchIconAction(icon: Int, label: String, onClick: () -> Unit) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiIconButton(onClick = onClick, size = MochiButtonDefaults.BarItemSize) {
+            MochiPageIcon(icon, label, Modifier.size(MochiButtonDefaults.IconGlyphMedium))
+        }
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         MiuixIconButton(onClick = onClick) {
             MiuixIcon(painterResource(icon), label)
         }
@@ -169,7 +203,11 @@ internal fun SelectionTopBar(count: Int, onClose: () -> Unit, onSelectAll: () ->
         SearchIconAction(R.drawable.ic_done_all, "全选", onSelectAll)
         SearchIconAction(R.drawable.ic_delete, "删除", onDelete)
     }
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        AppTopBar(title = title, navigationIcon = close, actions = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { actions() }
+        })
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         MiuixTopAppBar(title = title, navigationIcon = close, actions = { actions() })
     } else {
         TopAppBar(
@@ -189,7 +227,18 @@ internal fun SelectionTopBar(count: Int, onClose: () -> Unit, onSelectAll: () ->
 @Composable
 internal fun SearchDeleteDialog(count: Int, onDismiss: () -> Unit, onDelete: () -> Unit) {
     val message = "确认要删除这 $count 项文件吗？"
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiConfirmationDialog(
+            visible = true,
+            title = "删除",
+            message = message,
+            onDismissRequest = onDismiss,
+            actions = persistentListOf(
+                MochiDialogAction("取消", MochiDialogActionRole.Cancel),
+                MochiDialogAction("删除", MochiDialogActionRole.Destructive, onClick = onDelete),
+            ),
+        )
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         WindowDialog(title = "删除", summary = message, show = true, onDismissRequest = onDismiss) {
             Spacer(Modifier.height(12.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

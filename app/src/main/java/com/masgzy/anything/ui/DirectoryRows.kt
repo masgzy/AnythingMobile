@@ -1,5 +1,6 @@
 package com.masgzy.anything.ui
 
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -23,6 +24,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.masgzy.anything.R
@@ -39,8 +41,13 @@ import top.yukonga.miuix.kmp.basic.IconButton as MiuixIconButton
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.RadioButtonPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
+import ui.feice.mochi.basic.MochiSwitch
+import ui.feice.mochi.basic.Text as MochiText
+import ui.feice.mochi.list.MochiListButton
+import ui.feice.mochi.list.MochiListRow
+import ui.feice.mochi.theme.MochiTheme
 
-/** Directory permission row: Miuix preference in HyperOS mode, Material list item in MD3. */
+/** All styles share the same persisted-permission check and removal action. */
 @Composable
 internal fun DirectoryPermissionRow(uriStr: String, onRemove: () -> Unit) {
     val context = LocalContext.current
@@ -51,7 +58,16 @@ internal fun DirectoryPermissionRow(uriStr: String, onRemove: () -> Unit) {
         "授权已失效（目录被移动或权限被回收），请删除后重新添加"
     }
     val icon = if (valid) R.drawable.ic_folder else R.drawable.ic_folder_off
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiListRow(
+            title = SafDirs.displayName(uriStr),
+            subtitle = subtitle,
+            leading = { MochiPageIcon(icon, tint = if (valid) uiPalette().primary else uiPalette().error) },
+            trailing = {
+                AppIconButton(onClick = onRemove) { MochiPageIcon(R.drawable.ic_close, "移除目录") }
+            },
+        )
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         BasicComponent(
             title = SafDirs.displayName(uriStr),
             summary = subtitle,
@@ -90,7 +106,12 @@ internal fun DirectoryPermissionRow(uriStr: String, onRemove: () -> Unit) {
 
 @Composable
 internal fun DirectoryScopeRow(title: String, desc: String, selected: Boolean, onClick: () -> Unit) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiListRow(
+            title = title, subtitle = desc, checked = selected, selected = selected,
+            role = Role.RadioButton, onClick = onClick,
+        )
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         RadioButtonPreference(
             title = title, summary = desc, selected = selected, onClick = onClick,
             modifier = Modifier.semantics { this.selected = selected },
@@ -131,7 +152,18 @@ internal fun AndroidDataPermissionRow(
             }
         }
     }
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiListRow(
+            title = "Android/data", subtitle = "应用数据目录",
+            onClick = { change(!enabled) }, toggleableState = ToggleableState(enabled), role = Role.Switch,
+            leading = { MochiPageIcon(R.drawable.ic_folder_special) },
+            trailing = { MochiSwitch(checked = enabled, onCheckedChange = null) },
+        )
+        MochiText(
+            summary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            style = MochiTheme.textStyles.footnote, color = uiPalette().onSurfaceVariant,
+        )
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         SwitchPreference(
             checked = enabled, onCheckedChange = change, title = "Android/data（应用数据目录）", summary = summary,
             startAction = { MiuixIcon(painterResource(R.drawable.ic_folder_special), null, Modifier.size(24.dp)) },
@@ -154,6 +186,8 @@ internal fun AndroidDataPermissionRow(
         val action = if (needsDownload) onOpenDownload else onRequestPermission
         if (LocalUiMode.current == DesignStyle.MIUIX) {
             ArrowPreference(title = label, onClick = action)
+        } else if (LocalUiMode.current == DesignStyle.MOCHI) {
+            MochiListButton(text = label, onClick = action)
         } else {
             AppTextButton(onClick = action) { AppText(label) }
         }
@@ -162,7 +196,9 @@ internal fun AndroidDataPermissionRow(
 
 @Composable
 internal fun DirectoryInfoRow(title: String, summary: String, icon: Int) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiPageInfo(title, summary, icon)
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         BasicComponent(
             title = title,
             summary = summary,

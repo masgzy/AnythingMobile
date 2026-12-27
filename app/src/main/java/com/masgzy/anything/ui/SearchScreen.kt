@@ -32,7 +32,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,10 +55,11 @@ import com.masgzy.anything.data.UiHit
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import ui.feice.mochi.list.mochiListSection
+import ui.feice.mochi.list.rows
 
 
-/** 搜索状态与交互共享；页面控件分别采用 Material 3 与 Miuix。 */
+/** 搜索状态与交互共享；页面控件分别采用 Material 3、Miuix 与 Mochi。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(
@@ -70,7 +70,6 @@ fun SearchScreen(
     val context = LocalContext.current
     val repoState by viewModel.repo.state.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(pageCount = { 3 })
 
     var query by remember { mutableStateOf("") }
@@ -192,9 +191,7 @@ fun SearchScreen(
                         )
                     }
 
-                    SearchTabs(pagerState.currentPage) { i ->
-                        scope.launch { pagerState.animateScrollToPage(i) }
-                    }
+                    SearchTabs(pagerState)
 
                     // 横条随内容布局，扫描时显示不确定进度。
                     androidx.compose.animation.AnimatedVisibility(
@@ -345,6 +342,8 @@ private fun HitListPage(
         sort.sort(filtered)
     }
 
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
+    val inset = if (mochi) 16.dp else 0.dp
     when {
         query.isBlank() -> EmptyHint(
             if (page == 1) "请输入查找关键字" else "请在上方搜索栏中输入搜索内容",
@@ -353,7 +352,7 @@ private fun HitListPage(
         visible.isEmpty() -> EmptyHint("未找到匹配结果", Modifier.padding(bottom = bottomPadding))
         else -> LazyColumn(
             Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = bottomPadding, top = 8.dp),
+            contentPadding = PaddingValues(start = inset, end = inset, bottom = bottomPadding, top = 8.dp),
             verticalArrangement = Arrangement.spacedBy(if (LocalUiMode.current == DesignStyle.MIUIX) 8.dp else 0.dp),
         ) {
             item(key = "header-$page") {
@@ -367,13 +366,20 @@ private fun HitListPage(
                 // 有筛选时列表只含筛选后的条目，计数与之一致
                 ResultHeader(header, if (filter.isAll) realTotal else visible.size.toLong())
             }
-            items(visible, key = { it.path }) { hit ->
+            val result: @Composable (UiHit) -> Unit = { hit ->
                 HitItem(
                     hit = hit,
                     selected = hit.path in selected,
                     onClick = { onItemClick(hit) },
                     onLongClick = { onItemLongClick(hit) },
                 )
+            }
+            if (mochi) {
+                mochiListSection(key = "hits-$page") {
+                    rows(visible, key = { it.path }) { result(it) }
+                }
+            } else {
+                items(visible, key = { it.path }) { result(it) }
             }
             item(key = "footer-$page") {
                 val truncated = filter.isAll && realTotal > visible.size

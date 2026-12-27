@@ -23,8 +23,8 @@ import com.masgzy.anything.ui.theme.PaletteStyle
  *   - 反转颜色：对静态方案所有角色取反（ImageToolbox 同款）；
  *   - AMOLED 纯黑：深色模式下将 surface 置为纯黑，省电护眼。
  * 功能设置：
- *   - 设计风格（alpha28）：Material Design 3 / Miuix（HyperOS 风格）——
- *     KSU 同款双设计切换；Miuix 风格经 miuix-ui 的 ThemeController 生成
+ *   - 设计风格：Material Design 3 / Miuix（HyperOS 风格）/ Mochi（麻薯）。
+ *     Miuix 风格经 miuix-ui 的 ThemeController 生成
  *     HyperOS 色板（主色种子/调色板风格/动态取色与 M3 模式共享同一套设置），
  *     未迁移的组件回退 MaterialTheme（用户自定义配色不丢失）；
  *   - 进入应用时自动更新索引（增量，有变动才重解析）；
@@ -45,7 +45,7 @@ import com.masgzy.anything.ui.theme.PaletteStyle
  */
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    /** 设计风格（alpha28，KSU 同款双设计）：MD3（默认，历史行为） / Miuix。 */
+    /** 按枚举名持久化；旧版本及首次安装均保持 MD3 默认值。 */
     val designStyle: DesignStyle = DesignStyle.MATERIAL,
     val dynamicColor: Boolean = true,
     val roleColors: RoleColors = ColorTupleDefaults.defaultRoles,
@@ -89,13 +89,13 @@ data class AppSettings(
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
 /**
- * 设计风格（alpha28，参照 KernelSU 的 UiMode 双设计）：
+ * 设计风格：
  *  - [MATERIAL]：Material Design 3（历史默认，material-kolor 调色引擎）；
  *  - [MIUIX]：Miuix（HyperOS 风格）—— miuix-ui ThemeController 生成色板，
  *    组件层经 LocalUiMode 派发（底栏/顶栏/设置分组等 chrome 换 HyperOS 观感）。
- * 液态玻璃底栏（NPatch 同款）在两种风格下均可用。
+ *  - [MOCHI]：麻薯原生组件，复用完整的角色调色方案。
  */
-enum class DesignStyle { MATERIAL, MIUIX }
+enum class DesignStyle { MATERIAL, MIUIX, MOCHI }
 
 /** 索引/搜索范围三模式（alpha26，替代 scopedSearchOnly 布尔）。 */
 enum class IndexScope {

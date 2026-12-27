@@ -41,6 +41,9 @@ import top.yukonga.miuix.kmp.basic.CardDefaults as MiuixCardDefaults
 import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
 import top.yukonga.miuix.kmp.basic.LinearProgressIndicator as MiuixProgress
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.basic.MochiPageControl
+import ui.feice.mochi.list.MochiListIconTile
+import ui.feice.mochi.theme.MochiTheme
 
 private data class WelcomeStep(val icon: Int, val title: String, val summary: String)
 
@@ -55,6 +58,7 @@ fun WelcomeScreen(onFinish: () -> Unit) {
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(pageCount = { welcomeSteps.size })
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
     val palette = uiPalette()
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
@@ -66,7 +70,9 @@ fun WelcomeScreen(onFinish: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             val progress = (pagerState.currentPage + 1f) / welcomeSteps.size
-            if (miuix) {
+            if (mochi) {
+                MochiPageControl(state = pagerState, modifier = Modifier.align(Alignment.CenterHorizontally))
+            } else if (miuix) {
                 MiuixProgress(modifier = Modifier.fillMaxWidth(), progress = progress)
             } else {
                 LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
@@ -74,7 +80,12 @@ fun WelcomeScreen(onFinish: () -> Unit) {
             AppText(
                 "第 ${pagerState.currentPage + 1} 步，共 ${welcomeSteps.size} 步",
                 color = palette.onSurfaceVariant,
-                style = if (miuix) MiuixTheme.textStyles.footnote1 else MaterialTheme.typography.labelMedium,
+                modifier = if (mochi) Modifier.align(Alignment.CenterHorizontally) else Modifier,
+                style = when {
+                    mochi -> MochiTheme.textStyles.footnote
+                    miuix -> MiuixTheme.textStyles.footnote1
+                    else -> MaterialTheme.typography.labelMedium
+                },
             )
             if (pagerState.currentPage == welcomeSteps.lastIndex) {
                 AppButton(onClick = onFinish, modifier = Modifier.fillMaxWidth()) { AppText("开始使用") }
@@ -99,6 +110,7 @@ fun WelcomeScreen(onFinish: () -> Unit) {
 @Composable
 private fun WelcomePage(step: WelcomeStep, miuix: Boolean) {
     val palette = uiPalette()
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val pageHeight = maxHeight
         Column(
@@ -107,7 +119,11 @@ private fun WelcomePage(step: WelcomeStep, miuix: Boolean) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp, BiasAlignment.Vertical(-0.36f)),
         ) {
-            if (miuix) {
+            if (mochi) {
+                MochiListIconTile(containerColor = palette.primary, contentColor = palette.onPrimary, size = 104.dp) {
+                    MochiPageIcon(step.icon, modifier = Modifier.size(54.dp))
+                }
+            } else if (miuix) {
                 MiuixCard(
                     cornerRadius = 30.dp,
                     colors = MiuixCardDefaults.defaultColors(color = palette.primaryContainer),
@@ -130,12 +146,20 @@ private fun WelcomePage(step: WelcomeStep, miuix: Boolean) {
             AppText(
                 step.title,
                 modifier = Modifier.semantics { heading() },
-                style = if (miuix) MiuixTheme.textStyles.title1 else MaterialTheme.typography.headlineLarge,
+                style = when {
+                    mochi -> MochiTheme.textStyles.largeTitle
+                    miuix -> MiuixTheme.textStyles.title1
+                    else -> MaterialTheme.typography.headlineLarge
+                },
                 textAlign = TextAlign.Center,
             )
             AppText(
                 step.summary,
-                style = if (miuix) MiuixTheme.textStyles.body1 else MaterialTheme.typography.bodyLarge,
+                style = when {
+                    mochi -> MochiTheme.textStyles.body
+                    miuix -> MiuixTheme.textStyles.body1
+                    else -> MaterialTheme.typography.bodyLarge
+                },
                 color = palette.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )

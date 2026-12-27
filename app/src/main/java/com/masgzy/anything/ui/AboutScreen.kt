@@ -24,12 +24,18 @@ import com.masgzy.anything.R
 import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.UpdateRepository
 import com.masgzy.anything.ui.theme.LocalUiMode
+import com.masgzy.anything.ui.theme.uiPalette
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 import top.yukonga.miuix.kmp.basic.HorizontalDivider as MiuixDivider
 import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
 import top.yukonga.miuix.kmp.basic.Text as MiuixText
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.basic.Text as MochiText
+import ui.feice.mochi.list.MochiListIconTile
+import ui.feice.mochi.list.MochiListRow
+import ui.feice.mochi.list.MochiListSection
+import ui.feice.mochi.theme.MochiTheme
 
 private const val LICENSE = "GPL-3.0 开源许可"
 private const val TAGLINE = "search everything on Android"
@@ -40,10 +46,36 @@ private const val CREDITS = "致敬 SincereXIA 的原版 Anything\n本应用为�
 fun AboutContent(modifier: Modifier = Modifier) {
     val uriHandler = LocalUriHandler.current
     val onOpenRepository = { uriHandler.openUri(UpdateRepository.REPO_URL) }
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        AboutMochi(modifier, onOpenRepository)
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         AboutMiuix(modifier, onOpenRepository)
     } else {
         AboutMaterial(modifier, onOpenRepository)
+    }
+}
+
+@Composable
+private fun AboutMochi(modifier: Modifier, onOpenRepository: () -> Unit) {
+    val p = uiPalette()
+    val type = MochiTheme.textStyles
+    Column(
+        modifier.fillMaxWidth().padding(vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        MochiListIconTile(containerColor = p.primary, contentColor = p.onPrimary, size = 72.dp) {
+            MochiPageIcon(R.drawable.ic_search, modifier = Modifier.size(40.dp))
+        }
+        MochiText("Anything", style = type.largeTitle, color = p.onSurface)
+        MochiText(TAGLINE, style = type.subhead, color = p.onSurfaceVariant)
+        MochiListSection(modifier = Modifier.padding(top = 8.dp), footer = CREDITS) {
+            MochiListRow(title = "版本", subtitle = "v${BuildConfig.VERSION_NAME} · $LICENSE")
+            MochiListRow(
+                title = "GitHub 仓库", onClick = onOpenRepository,
+                trailing = { MochiPageIcon(R.drawable.ic_open_in_new, tint = p.primary) },
+            )
+        }
     }
 }
 

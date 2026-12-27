@@ -17,6 +17,8 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeColorSpec
 import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.theme.ThemePaletteStyle
+import ui.feice.mochi.material3.toMochiColorScheme
+import ui.feice.mochi.theme.MochiTheme
 
 /** RoleColors（六角色存储模型）-> ColorTuple（调色引擎种子模型）。 */
 fun RoleColors.toColorTuple() = ColorTuple(
@@ -37,8 +39,9 @@ fun RoleColors.toColorTuple() = ColorTuple(
  *    （调色板风格 PaletteStyle 9 种 + 对比度 contrastLevel -1..1），
  *    再经动态错误色/表现力文字色/浅色表面重推/AMOLED/反转颜色后处理；
  *  - 所有颜色变更带 tween(400) 过渡动画（ImageToolbox 同款）；
- *  - 设计风格（alpha28，KSU UiMode 同款双设计）：
+ *  - 设计风格：
  *      MATERIAL（默认）= 上面的 M3 方案；
+ *      MOCHI = 使用完整的角色颜色，但保留麻薯原生字阶、圆角与按压动效；
  *      MIUIX = 内层 MiuixTheme（从壁纸或用户主色生成 HyperOS 色板；静态调色板
  *      风格与 M3 共享）。原生控件各读各自的主题；共享的自绘内容经 [uiPalette] 取色。
  */
@@ -101,8 +104,16 @@ fun AnythingTheme(
             }
         }
     } else {
-        CompositionLocalProvider(LocalUiMode provides DesignStyle.MATERIAL) {
-            MaterialTheme(colorScheme = colorScheme, content = content)
+        CompositionLocalProvider(LocalUiMode provides settings.designStyle) {
+            MaterialTheme(colorScheme = colorScheme) {
+                if (settings.designStyle == DesignStyle.MOCHI) {
+                    // 直接传入已插值的角色色，避免再次生成色板或启动第二套过渡。
+                    val colors = remember(colorScheme) { colorScheme.toMochiColorScheme() }
+                    MochiTheme(colors = colors, systemBarAppearance = false, content = content)
+                } else {
+                    content()
+                }
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -28,6 +29,10 @@ import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text as MiuixText
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.basic.Text as MochiText
+import ui.feice.mochi.list.MochiListCard
+import ui.feice.mochi.list.MochiListSection
+import ui.feice.mochi.theme.MochiTheme
 
 private data class HelpExample(val command: String, val description: String)
 private data class HelpSection(val title: String, val examples: List<HelpExample> = emptyList(), val notes: List<String> = emptyList())
@@ -72,15 +77,19 @@ private val helpSections = listOf(
 @Composable
 fun SyntaxHelpScreen(onBack: () -> Unit) {
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
     AppScaffold(
-        containerColor = if (miuix) uiPalette().background else MaterialTheme.colorScheme.surface,
+        containerColor = if (miuix || mochi) uiPalette().background else MaterialTheme.colorScheme.surface,
         topBar = {
             AppTopBar(
                 title = "搜索语法教程",
                 navigationIcon = {
                     AppIconButton(onClick = onBack) {
-                        val painter = painterResource(R.drawable.ic_arrow_back)
-                        if (miuix) MiuixIcon(painter, "返回") else Icon(painter, "返回")
+                        when {
+                            mochi -> MochiPageIcon(R.drawable.ic_arrow_back, "返回")
+                            miuix -> MiuixIcon(painterResource(R.drawable.ic_arrow_back), "返回")
+                            else -> Icon(painterResource(R.drawable.ic_arrow_back), "返回")
+                        }
                     }
                 },
             )
@@ -91,7 +100,12 @@ fun SyntaxHelpScreen(onBack: () -> Unit) {
                 .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(if (miuix) 12.dp else 16.dp),
         ) {
-            if (miuix) {
+            if (mochi) {
+                MochiListCard {
+                    MochiPageInfo("三种检索范围", HELP_OVERVIEW, R.drawable.ic_search)
+                }
+                helpSections.forEach { MochiHelpSection(it) }
+            } else if (miuix) {
                 MiuixCard(Modifier.fillMaxWidth()) {
                     BasicComponent(title = "三种检索范围", summary = HELP_OVERVIEW)
                 }
@@ -109,6 +123,31 @@ fun SyntaxHelpScreen(onBack: () -> Unit) {
                 }
                 helpSections.forEach { MaterialHelpSection(it) }
             }
+        }
+    }
+}
+
+@Composable
+private fun MochiHelpSection(section: HelpSection) {
+    val p = uiPalette()
+    val type = MochiTheme.textStyles
+    MochiListSection(header = section.title, animateHeight = false) {
+        section.examples.forEach { sample ->
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                SelectionContainer {
+                    MochiText(sample.command, style = type.titleMedium.copy(fontFamily = FontFamily.Monospace), color = p.primary)
+                }
+                MochiText(sample.description, style = type.subhead, color = p.onSurfaceVariant)
+            }
+        }
+        section.notes.forEach { note ->
+            MochiText(
+                "• $note", modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                style = type.subhead, color = p.onSurfaceVariant,
+            )
         }
     }
 }

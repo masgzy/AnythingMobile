@@ -180,6 +180,9 @@ dependencies {
     // 与 miuix-blur 同版本同发布线，保证 blur/theme 之间 API 一致
     implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.4")
     implementation("top.yukonga.miuix.kmp:miuix-preference:0.9.4")
+    // 麻薯原生控件与玻璃底栏；桥接模块只做角色色转换，不接管组件外观。
+    implementation("io.github.feice11:mochi-compose:0.8.1")
+    implementation("io.github.feice11:mochi-material3:0.8.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
     implementation("androidx.core:core-ktx:1.19.0")

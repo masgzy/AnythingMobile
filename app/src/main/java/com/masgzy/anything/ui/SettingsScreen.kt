@@ -12,13 +12,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -60,6 +60,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -67,6 +68,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -84,16 +86,37 @@ import com.masgzy.anything.ui.theme.ColorTupleDefaults
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.PaletteStyle
 import com.masgzy.anything.ui.theme.uiPalette
+import kotlinx.collections.immutable.persistentListOf
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.basic.MochiActivityIndicator
+import ui.feice.mochi.basic.MochiChip
+import ui.feice.mochi.basic.MochiDialog
+import ui.feice.mochi.basic.MochiDialogAction
+import ui.feice.mochi.basic.MochiDialogActionRole
+import ui.feice.mochi.basic.MochiDialogScrollContent
+import ui.feice.mochi.basic.MochiSwitch
+import ui.feice.mochi.list.MochiListDefaults
+import ui.feice.mochi.list.MochiListIconTile
+import ui.feice.mochi.list.MochiListLeadingStyle
+import ui.feice.mochi.list.MochiListRow
+import ui.feice.mochi.list.MochiListSection
+import ui.feice.mochi.list.MochiListSectionHeader
+import ui.feice.mochi.list.MochiListSliderRow
+import ui.feice.mochi.theme.LocalContentColor as MochiContentColor
+import ui.feice.mochi.theme.MochiTheme
 
-/**
- * 两种风格共用设置状态和回调；下面的渲染函数分别使用 MD3 与 Miuix 控件。
- */
+private fun DesignStyle.label(): String = when (this) {
+    DesignStyle.MATERIAL -> "Material Design 3"
+    DesignStyle.MIUIX -> "Miuix · HyperOS 风格"
+    DesignStyle.MOCHI -> "Mochi · 麻薯"
+}
+
+/** 三种风格共用设置状态和回调，分组、条目与弹层分别使用各自的控件。 */
 @Composable
 fun SettingsScreen(
     viewModel: AppViewModel,
@@ -106,6 +129,7 @@ fun SettingsScreen(
     val scanning = repoState.phase != ScanPhase.IDLE
     val monetAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
     val shizukuState by viewModel.shizukuState.collectAsStateWithLifecycle()
     val externalCount by viewModel.externalCount.collectAsStateWithLifecycle()
     val privCacheBytes by viewModel.privCacheBytes.collectAsStateWithLifecycle()
@@ -127,10 +151,7 @@ fun SettingsScreen(
         ThemeMode.LIGHT -> "浅色"
         ThemeMode.DARK -> "深色"
     }
-    val designStyleLabel = when (settings.designStyle) {
-        DesignStyle.MATERIAL -> "Material Design 3"
-        DesignStyle.MIUIX -> "Miuix · HyperOS 风格"
-    }
+    val designStyleLabel = settings.designStyle.label()
     val sortLabel = settings.searchSort.label()
 
     AppScaffold(
@@ -142,7 +163,7 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
-                // MD3 = 16dp（KSU 分段卡同款边距）；Miuix = 12dp（NPatch 卡边距）
+                // MD3 / Mochi = 16dp；Miuix = 12dp（NPatch 卡边距）
                 .padding(
                     horizontal = if (miuix) 12.dp else 16.dp,
                 )
@@ -150,11 +171,10 @@ fun SettingsScreen(
                 // 悬浮底栏实测占位（NPatch LocalFloatingBottomBarPadding 同款）：
                 // 尾部内容滚动到底时不被底栏遮挡
                 .padding(bottom = LocalFloatingBarPadding.current),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(if (mochi) MochiListDefaults.SectionSpacing else 14.dp),
         ) {
             // ---- 外观 ----
-            SectionHeader("外观")
-            GroupCard {
+            GroupCard("外观") {
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_design_style),
                     title = "设计风格",
@@ -227,8 +247,11 @@ fun SettingsScreen(
                     SwitchItem(
                         icon = painterResource(R.drawable.ic_contrast),
                         title = "不使用AGSL",
-                        subtitle = if (required) "Android 13 以下已自动使用兼容模式"
-                            else "改用旧版 Android 的兼容渲染，保留模糊、折射和高光",
+                        subtitle = when {
+                            required && mochi && Build.VERSION.SDK_INT >= 29 -> "底栏优先使用 OpenGL ES 3，不支持时使用兼容渲染"
+                            required -> "Android 13 以下底栏自动使用兼容渲染"
+                            else -> "仅对底栏生效，使用兼容渲染模拟折射和高光"
+                        },
                         enabled = !required,
                         checked = required || settings.disableAgsl,
                         onCheckedChange = viewModel::setDisableAgsl,
@@ -237,8 +260,7 @@ fun SettingsScreen(
             }
 
             // ---- 索引 ----
-            SectionHeader("索引")
-            GroupCard {
+            GroupCard("索引") {
                 SwitchItem(
                     icon = painterResource(R.drawable.ic_sync),
                     title = "进入应用时自动更新索引",
@@ -268,8 +290,7 @@ fun SettingsScreen(
             }
 
             // ---- 扩展扫描（Shizuku / Stellar）：开关已迁入「目录」页条目 ----
-            SectionHeader("特权通道")
-            GroupCard {
+            GroupCard("特权通道") {
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_key),
                     title = "Shizuku / Stellar 授权",
@@ -302,8 +323,7 @@ fun SettingsScreen(
             }
 
             // ---- 结果 ----
-            SectionHeader("结果")
-            GroupCard {
+            GroupCard("结果") {
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_sort_by_alpha),
                     title = stringResource(R.string.search_sort_title),
@@ -319,8 +339,7 @@ fun SettingsScreen(
             }
 
             // ---- 其他 ----
-            SectionHeader("其他")
-            GroupCard {
+            GroupCard("其他") {
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_help),
                     title = "搜索语法教程",
@@ -392,8 +411,10 @@ fun SettingsScreen(
             }
 
             // ---- 关于 ----
-            SectionHeader("关于")
-            AboutContent()
+            Column(verticalArrangement = Arrangement.spacedBy(if (mochi) 0.dp else 14.dp)) {
+                SectionHeader("关于")
+                AboutContent()
+            }
         }
     }
 
@@ -416,14 +437,11 @@ fun SettingsScreen(
         )
     }
 
-    // ---- 设计风格选择（alpha28，KSU 同款双设计） ----
+    // ---- 设计风格选择 ----
     if (showDesignStyleDialog) {
         OptionsDialog(
             title = "设计风格",
-            options = listOf(
-                DesignStyle.MATERIAL to "Material Design 3",
-                DesignStyle.MIUIX to "Miuix · HyperOS 风格",
-            ),
+            options = DesignStyle.entries.map { it to it.label() },
             selected = settings.designStyle,
             onSelect = { style -> viewModel.setDesignStyle(style) },
             onDismiss = { showDesignStyleDialog = false },
@@ -581,6 +599,10 @@ private fun styleLabel(style: PaletteStyle): String = when (style) {
 
 @Composable
 private fun SectionHeader(text: String) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiListSectionHeader(text)
+        return
+    }
     if (LocalUiMode.current == DesignStyle.MIUIX) {
         top.yukonga.miuix.kmp.basic.SmallTitle(text = text)
         return
@@ -595,19 +617,22 @@ private fun SectionHeader(text: String) {
 }
 
 @Composable
-private fun GroupCard(content: @Composable ColumnScope.() -> Unit) {
+private fun GroupCard(header: String? = null, content: @Composable () -> Unit) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiListSection(header = header, animateHeight = false, content = content)
+        return
+    }
+    if (header != null) SectionHeader(header)
     if (LocalUiMode.current == DesignStyle.MIUIX) {
         MiuixCard(
             modifier = Modifier.fillMaxWidth(),
             insideMargin = PaddingValues(0.dp),
-            content = content,
-        )
+        ) { content() }
     } else {
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
-            content = content,
-        )
+        ) { content() }
     }
 }
 
@@ -622,7 +647,18 @@ private fun PreferenceItem(
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        val start: (@Composable () -> Unit)? = when {
+            leading != null -> leading
+            icon != null -> ({ MochiPreferenceIcon(icon) })
+            else -> null
+        }
+        MochiListRow(
+            title = title, subtitle = subtitle, modifier = modifier, enabled = enabled,
+            leading = start, leadingStyle = MochiListLeadingStyle.Tile, trailing = trailing,
+            chevron = onClick != null, onClick = onClick,
+        )
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         val start: (@Composable () -> Unit)? = when {
             leading != null -> leading
             icon != null -> ({ MiuixPreferenceIcon(icon, enabled) })
@@ -686,7 +722,15 @@ private fun SwitchItem(
     onCheckedChange: (Boolean) -> Unit,
     enabled: Boolean = true,
 ) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiListRow(
+            title = title, subtitle = subtitle, enabled = enabled,
+            leading = { MochiPreferenceIcon(icon) }, leadingStyle = MochiListLeadingStyle.Tile,
+            role = Role.Switch, toggleableState = ToggleableState(checked),
+            onClick = { onCheckedChange(!checked) },
+            trailing = { MochiSwitch(checked = checked, onCheckedChange = null, enabled = enabled) },
+        )
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         SwitchPreference(
             title = title, summary = subtitle, checked = checked, enabled = enabled,
             onCheckedChange = onCheckedChange, startAction = { MiuixPreferenceIcon(icon, enabled) },
@@ -696,6 +740,17 @@ private fun SwitchItem(
             icon = icon, title = title, subtitle = subtitle, enabled = enabled,
             modifier = Modifier.toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange),
             trailing = { Switch(checked = checked, onCheckedChange = null, enabled = enabled) },
+        )
+    }
+}
+
+@Composable
+private fun MochiPreferenceIcon(icon: Painter) {
+    val palette = uiPalette()
+    MochiListIconTile(containerColor = palette.primary, contentColor = palette.onPrimary) {
+        Image(
+            icon, contentDescription = null, modifier = Modifier.size(18.dp),
+            colorFilter = ColorFilter.tint(MochiContentColor.current),
         )
     }
 }
@@ -714,7 +769,9 @@ private fun MiuixPreferenceIcon(icon: Painter, enabled: Boolean) {
 
 @Composable
 private fun SettingsProgressIndicator() {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiActivityIndicator(size = 18.dp)
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         top.yukonga.miuix.kmp.basic.CircularProgressIndicator(size = 18.dp, strokeWidth = 2.dp)
     } else {
         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -742,7 +799,7 @@ private fun PulseDot() {
     )
 }
 
-/** 单选弹窗（主题模式 / 设计风格等共用）：Miuix 风格走 HyperOS 弹层。 */
+/** 主题模式、设计风格、调色板等共用；点击条目立即应用，取消或返回不更改。 */
 @Composable
 private fun <T> OptionsDialog(
     title: String,
@@ -751,6 +808,26 @@ private fun <T> OptionsDialog(
     onSelect: (T) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiDialog(
+            visible = true, title = title, onDismissRequest = onDismiss, dismissOnOutsideTap = true,
+            actions = persistentListOf(MochiDialogAction("取消", MochiDialogActionRole.Cancel)),
+        ) {
+            MochiDialogScrollContent(Modifier.selectableGroup()) {
+                options.forEach { (value, label) ->
+                    MochiListRow(
+                        title = label, checked = selected == value, selected = selected == value,
+                        role = Role.RadioButton,
+                        onClick = {
+                            onDismiss()
+                            onSelect(value)
+                        },
+                    )
+                }
+            }
+        }
+        return
+    }
     if (LocalUiMode.current == DesignStyle.MIUIX) {
         MiuixOptionsDialog(title, options, selected, onSelect, onDismiss)
         return
@@ -830,6 +907,7 @@ private fun PaletteSheet(
     var roles by remember { mutableStateOf(current) }
     var expandedRole by remember { mutableStateOf<String?>(null) }
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
     val palette = uiPalette()
     val selectedPresetName = if (dynamicColorOn) null else ColorTupleDefaults.presets
         .firstOrNull { if (miuix) it.second.primary == roles.primary else it.second == roles }?.first
@@ -839,12 +917,16 @@ private fun PaletteSheet(
             Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, top = if (miuix) 20.dp else 0.dp, bottom = 28.dp),
+                .padding(start = 16.dp, end = 16.dp, top = if (miuix || mochi) 20.dp else 0.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             AppText(
                 "配色方案",
-                style = if (miuix) MiuixTheme.textStyles.title3 else MaterialTheme.typography.headlineSmall,
+                style = when {
+                    mochi -> MochiTheme.textStyles.navTitle
+                    miuix -> MiuixTheme.textStyles.title3
+                    else -> MaterialTheme.typography.headlineSmall
+                },
                 modifier = Modifier.padding(horizontal = 8.dp),
             )
 
@@ -866,7 +948,7 @@ private fun PaletteSheet(
                     SwitchItem(
                         icon = painterResource(R.drawable.ic_invert_colors),
                         title = "反转颜色",
-                        subtitle = "反转 Material Design 3 的配色",
+                        subtitle = if (mochi) "反转当前主题的配色" else "反转 Material Design 3 的配色",
                         checked = invertColors, enabled = !dynamicColorOn,
                         onCheckedChange = onInvertColorsChange,
                     )
@@ -912,8 +994,10 @@ private fun PaletteSheet(
                             onToggle = { expandedRole = if (expandedRole == def.key) null else def.key },
                             onColorChange = { argb ->
                                 val next = def.set(roles, argb)
-                                roles = next
-                                onEditRole(next)
+                                if (next != roles) {
+                                    roles = next
+                                    onEditRole(next)
+                                }
                             },
                         )
                     }
@@ -951,8 +1035,16 @@ private fun ContrastPreference(
     onValueChangeFinished: (Float) -> Unit,
 ) {
     var draft by remember(value) { mutableStateOf(value) }
-    val icon = painterResource(R.drawable.ic_contrast)
     val displayValue = "%.2f".format(draft)
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiListSliderRow(
+            title = "对比度", valueText = displayValue, enabled = enabled,
+            value = draft, onValueChange = { draft = it }, valueRange = -1f..1f, steps = 199,
+            origin = 0f, onValueChangeFinished = { onValueChangeFinished(draft) },
+        )
+        return
+    }
+    val icon = painterResource(R.drawable.ic_contrast)
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column {
             ListItem(
@@ -982,7 +1074,12 @@ private fun PresetChip(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiChip(
+            label = name, selected = selected, onClick = onClick,
+            leadingIcon = { PaletteSwatch(roles) },
+        )
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         MiuixCard(
             modifier = Modifier.semantics { this.selected = selected },
             cornerRadius = 14.dp, insideMargin = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
@@ -1025,11 +1122,15 @@ private fun RoleSection(
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
     val title = def.label
     val subtitle = hexOf(argb)
-    val expandIcon = painterResource(if (expanded) R.drawable.ic_expand_less else R.drawable.ic_expand_more)
-    val state = Modifier.semantics { stateDescription = if (expanded) "已展开" else "已收起" }
     val swatch: @Composable () -> Unit = {
         Box(Modifier.size(28.dp).background(Color(argb), CircleShape).border(1.dp, uiPalette().outlineVariant, CircleShape))
     }
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiRoleColorRow(title, argb, onColorChange, swatch)
+        return
+    }
+    val expandIcon = painterResource(if (expanded) R.drawable.ic_expand_less else R.drawable.ic_expand_more)
+    val state = Modifier.semantics { stateDescription = if (expanded) "已展开" else "已收起" }
     val editor: @Composable () -> Unit = {
         AnimatedVisibility(
             visible = expanded,

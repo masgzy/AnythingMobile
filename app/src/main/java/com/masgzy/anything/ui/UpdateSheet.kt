@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -35,6 +36,8 @@ import com.masgzy.anything.ui.theme.uiPalette
 import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 import top.yukonga.miuix.kmp.basic.Text as MiuixText
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.basic.MochiSurface
+import ui.feice.mochi.theme.MochiTheme
 
 /**
  * 更新说明从 GitHub Release 渲染；下载仍交由浏览器和系统安装器处理。
@@ -46,6 +49,7 @@ fun UpdateSheet(
 ) {
     val uriHandler = LocalUriHandler.current
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
     val palette = uiPalette()
     // WindowBottomSheet already supplies the horizontal Miuix inset.
     val horizontalInset = if (miuix) 0.dp else 20.dp
@@ -56,19 +60,33 @@ fun UpdateSheet(
                 .padding(horizontal = horizontalInset, vertical = if (miuix) 12.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (!miuix) {
+            if (mochi) {
+                MochiPageIcon(R.drawable.ic_system_update_alt, modifier = Modifier.size(26.dp), tint = palette.primary)
+                Spacer(Modifier.size(12.dp))
+            } else if (!miuix) {
                 Icon(painterResource(R.drawable.ic_system_update_alt), null, Modifier.size(26.dp), tint = palette.primary)
                 Spacer(Modifier.size(12.dp))
             }
             AppText(
                 "发现新版本 ${release.tagName.removePrefix("v")}",
-                style = if (miuix) MiuixTheme.textStyles.title3 else MaterialTheme.typography.headlineSmall,
+                style = when {
+                    mochi -> MochiTheme.textStyles.titleLarge
+                    miuix -> MiuixTheme.textStyles.title3
+                    else -> MaterialTheme.typography.headlineSmall
+                },
                 fontWeight = FontWeight.Bold,
             )
         }
 
         val body = release.body.ifBlank { "（本次发布未填写更新说明）" }
-        if (miuix) {
+        if (mochi) {
+            MochiSurface(
+                modifier = Modifier.weight(1f, fill = false).fillMaxWidth().padding(horizontal = horizontalInset, vertical = 12.dp),
+                color = palette.surfaceContainer,
+            ) {
+                ReleaseNotes(body, padding = 16.dp)
+            }
+        } else if (miuix) {
             MiuixCard(Modifier.weight(1f, fill = false).fillMaxWidth().padding(bottom = 12.dp)) {
                 ReleaseNotes(body, padding = 16.dp)
             }
@@ -85,7 +103,7 @@ fun UpdateSheet(
             horizontalArrangement = Arrangement.spacedBy(10.dp, if (miuix) Alignment.CenterHorizontally else Alignment.End),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val buttonModifier = if (miuix) Modifier.weight(1f) else Modifier
+            val buttonModifier = if (miuix || mochi) Modifier.weight(1f) else Modifier
             AppTextButton(onClick = onDismiss, modifier = buttonModifier) { AppText("下次再说") }
             AppButton(
                 onClick = { uriHandler.openUri(release.htmlUrl) },
@@ -97,7 +115,11 @@ fun UpdateSheet(
         // 提示：下载页需按设备架构选 APK
         AppText(
             "将在浏览器打开 GitHub Release 页面，按设备架构下载对应 APK 安装",
-            style = if (miuix) MiuixTheme.textStyles.footnote1 else MaterialTheme.typography.bodySmall,
+            style = when {
+                mochi -> MochiTheme.textStyles.footnote
+                miuix -> MiuixTheme.textStyles.footnote1
+                else -> MaterialTheme.typography.bodySmall
+            },
             color = palette.onSurfaceVariant,
             modifier = Modifier.padding(start = horizontalInset, end = horizontalInset, bottom = 20.dp),
         )
@@ -121,10 +143,23 @@ private fun ReleaseNotes(body: String, modifier: Modifier = Modifier, padding: a
 @Composable
 fun MarkdownBody(md: String) {
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
     val palette = uiPalette()
-    val compactHeading = if (miuix) MiuixTheme.textStyles.subtitle else MaterialTheme.typography.titleSmall
-    val heading = if (miuix) MiuixTheme.textStyles.title4 else MaterialTheme.typography.titleMedium
-    val body = if (miuix) MiuixTheme.textStyles.body2 else MaterialTheme.typography.bodyMedium
+    val compactHeading = when {
+        mochi -> MochiTheme.textStyles.subhead
+        miuix -> MiuixTheme.textStyles.subtitle
+        else -> MaterialTheme.typography.titleSmall
+    }
+    val heading = when {
+        mochi -> MochiTheme.textStyles.navTitle
+        miuix -> MiuixTheme.textStyles.title4
+        else -> MaterialTheme.typography.titleMedium
+    }
+    val body = when {
+        mochi -> MochiTheme.textStyles.subhead
+        miuix -> MiuixTheme.textStyles.body2
+        else -> MaterialTheme.typography.bodyMedium
+    }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         md.lines().forEach { raw ->
             val line = raw.trimEnd()
@@ -176,7 +211,10 @@ private fun ReleaseNoteText(
     fontWeight: FontWeight? = null,
     color: Color = uiPalette().onSurface,
 ) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        // Mochi Text only accepts String. Keep the inline code and bold spans intact.
+        BasicText(text, style = style.copy(color = color, fontWeight = fontWeight ?: style.fontWeight))
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         MiuixText(text, style = style, color = color, fontWeight = fontWeight)
     } else {
         Text(text, style = style, color = color, fontWeight = fontWeight)

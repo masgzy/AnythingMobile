@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -67,6 +68,17 @@ import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text as MiuixText
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
+import ui.feice.mochi.basic.MochiBadge
+import ui.feice.mochi.basic.MochiButtonDefaults
+import ui.feice.mochi.basic.MochiButtonStyle
+import ui.feice.mochi.basic.MochiChip
+import ui.feice.mochi.basic.MochiIconButton
+import ui.feice.mochi.basic.MochiProgressBar
+import ui.feice.mochi.basic.MochiSurface
+import ui.feice.mochi.list.MochiListCard
+import ui.feice.mochi.list.MochiListDefaults
+import ui.feice.mochi.list.MochiListRow
+import ui.feice.mochi.theme.MochiTheme
 
 /** 按扩展名判定文件类别（筛选快捷钮使用）。 */
 enum class FileCategory(val label: String, val iconRes: Int, val exts: Set<String>) {
@@ -110,19 +122,25 @@ fun iconResFor(hit: UiHit): Int = when {
 }
 
 @Composable
-internal fun searchTitleStyle() = if (LocalUiMode.current == DesignStyle.MIUIX) {
-    MiuixTheme.textStyles.title3
-} else MaterialTheme.typography.titleMedium
+internal fun searchTitleStyle() = when (LocalUiMode.current) {
+    DesignStyle.MOCHI -> MochiTheme.textStyles.navTitle
+    DesignStyle.MIUIX -> MiuixTheme.textStyles.title3
+    DesignStyle.MATERIAL -> MaterialTheme.typography.titleMedium
+}
 
 @Composable
-internal fun searchBodyStyle() = if (LocalUiMode.current == DesignStyle.MIUIX) {
-    MiuixTheme.textStyles.body2
-} else MaterialTheme.typography.bodyMedium
+internal fun searchBodyStyle() = when (LocalUiMode.current) {
+    DesignStyle.MOCHI -> MochiTheme.textStyles.subhead
+    DesignStyle.MIUIX -> MiuixTheme.textStyles.body2
+    DesignStyle.MATERIAL -> MaterialTheme.typography.bodyMedium
+}
 
 @Composable
-internal fun searchCaptionStyle() = if (LocalUiMode.current == DesignStyle.MIUIX) {
-    MiuixTheme.textStyles.footnote1
-} else MaterialTheme.typography.labelSmall
+internal fun searchCaptionStyle() = when (LocalUiMode.current) {
+    DesignStyle.MOCHI -> MochiTheme.textStyles.footnote
+    DesignStyle.MIUIX -> MiuixTheme.textStyles.footnote1
+    DesignStyle.MATERIAL -> MaterialTheme.typography.labelSmall
+}
 
 @Composable
 internal fun EmptyHint(text: String, modifier: Modifier = Modifier) {
@@ -146,11 +164,17 @@ internal fun ResultHeader(text: String, count: Long) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(text, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Badge(
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            ) { Text("$count 项") }
+            if (LocalUiMode.current == DesignStyle.MOCHI) {
+                val p = uiPalette()
+                AppText(text, Modifier.weight(1f), style = searchTitleStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                MochiBadge("$count 项", color = p.primaryContainer, contentColor = p.onPrimaryContainer)
+            } else {
+                Text(text, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Badge(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ) { Text("$count 项") }
+            }
         }
     }
 }
@@ -162,7 +186,25 @@ internal fun HitItem(hit: UiHit, selected: Boolean, onClick: () -> Unit, onLongC
     val summary = if (hit.matched == "content" && hit.snippet.isNotBlank()) hit.snippet
     else hit.path.substringBeforeLast('/', "")
     val size = if (hit.isFolder) null else formatSize(hit.size)
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        val p = uiPalette()
+        // Let one gesture handler own both tap and long press; the native row has only onClick.
+        MochiListRow(
+            title = hit.name,
+            subtitle = summary,
+            value = size?.takeIf { it.isNotEmpty() },
+            leading = { MochiPageIcon(icon, modifier = Modifier.size(24.dp)) },
+            selected = selected,
+            colors = if (selected) MochiListDefaults.colors(
+                content = p.onPrimaryContainer,
+                secondary = p.onPrimaryContainer.copy(alpha = 0.8f),
+                accent = p.onPrimaryContainer,
+            ) else MochiListDefaults.colors(),
+            modifier = Modifier
+                .background(if (selected) p.primaryContainer else Color.Transparent)
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+        )
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         val colors = MiuixTheme.colorScheme
         val secondary = if (selected) colors.onPrimary else colors.onSurfaceVariantSummary
         val end: (@Composable RowScope.() -> Unit)? = if (size.isNullOrEmpty()) null else {
@@ -203,7 +245,7 @@ internal fun HitItem(hit: UiHit, selected: Boolean, onClick: () -> Unit, onLongC
 /** The detail surface uses its design system's own sheet, metadata rows and actions. */
 @Composable
 internal fun DetailSheet(hit: UiHit, onOpen: () -> Unit, onShare: () -> Unit, onDelete: () -> Unit, onDismiss: () -> Unit) {
-    val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val mode = LocalUiMode.current
     val location = hit.path.substringBeforeLast('/', "").ifBlank { "/" }
     val openLabel = if (hit.isFolder) "打开目录" else "打开文件"
     AppSheet(onDismissRequest = onDismiss) {
@@ -225,12 +267,15 @@ internal fun DetailSheet(hit: UiHit, onOpen: () -> Unit, onShare: () -> Unit, on
                 val time = formatTime(hit.mtime)
                 if (time.isNotBlank()) DetailValue("修改时间", time)
             }
-            if (miuix) MiuixCard(Modifier.fillMaxWidth()) { metadata() }
-            else {
-                HorizontalDivider()
-                metadata()
+            when (mode) {
+                DesignStyle.MOCHI -> MochiListCard(content = metadata)
+                DesignStyle.MIUIX -> MiuixCard(Modifier.fillMaxWidth()) { metadata() }
+                DesignStyle.MATERIAL -> {
+                    HorizontalDivider()
+                    metadata()
+                }
             }
-            if (miuix) {
+            if (mode != DesignStyle.MATERIAL) {
                 AppButton(onClick = onOpen, modifier = Modifier.fillMaxWidth()) { AppText(openLabel) }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (!hit.isFolder) AppTextButton(onClick = onShare, modifier = Modifier.weight(1f)) { AppText("发送") }
@@ -249,7 +294,13 @@ internal fun DetailSheet(hit: UiHit, onOpen: () -> Unit, onShare: () -> Unit, on
 
 @Composable
 private fun DetailValue(label: String, value: String) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        // Keep long locations fully readable instead of truncating them to a row subtitle.
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+            AppText(label, style = MochiTheme.textStyles.body)
+            AppText(value, color = uiPalette().onSurfaceVariant, style = searchBodyStyle())
+        }
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         BasicComponent(title = label, summary = value)
     } else {
         ListItem(headlineContent = { Text(label) }, supportingContent = { Text(value) })
@@ -296,7 +347,15 @@ internal fun SearchFilterBar(
             }
         }
     }
-    if (miuix) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiSurface(modifier = containerModifier, color = palette.surfaceContainerHigh) {
+            Column(
+                Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                content = content,
+            )
+        }
+    } else if (miuix) {
         MiuixCard(
             modifier = containerModifier,
             colors = MiuixCardDefaults.defaultColors(background, palette.onSurface),
@@ -317,7 +376,23 @@ internal fun SearchFilterBar(
 
 @Composable
 private fun FilterControl(category: FileCategory, selected: Boolean, labelVisible: Boolean, onClick: () -> Unit) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        if (labelVisible) {
+            MochiChip(
+                label = category.label,
+                selected = selected,
+                onClick = onClick,
+                leadingIcon = { MochiPageIcon(category.iconRes, modifier = Modifier.size(18.dp)) },
+            )
+        } else {
+            MochiIconButton(
+                onClick = onClick,
+                modifier = Modifier.semantics { this.selected = selected },
+                style = if (selected) MochiButtonStyle.Filled else MochiButtonStyle.Tonal,
+                size = MochiButtonDefaults.IconSizeSmall,
+            ) { MochiPageIcon(category.iconRes, category.label, Modifier.size(20.dp)) }
+        }
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         val colors = MiuixTheme.colorScheme
         val container = if (selected) colors.primary else colors.secondaryVariant
         val foreground = if (selected) colors.onPrimary else colors.onSecondaryVariant
@@ -353,14 +428,23 @@ private fun FilterControl(category: FileCategory, selected: Boolean, labelVisibl
 
 @Composable
 private fun FileIcon(icon: Int, label: String?, modifier: Modifier, tint: Color) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) MiuixIcon(painterResource(icon), label, modifier, tint)
-    else Icon(painterResource(icon), label, modifier, tint)
+    when (LocalUiMode.current) {
+        DesignStyle.MOCHI -> MochiPageIcon(icon, label, modifier, tint)
+        DesignStyle.MIUIX -> MiuixIcon(painterResource(icon), label, modifier, tint)
+        DesignStyle.MATERIAL -> Icon(painterResource(icon), label, modifier, tint)
+    }
 }
 
 @Composable
 private fun SearchMessageCard(modifier: Modifier, error: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
     val p = uiPalette()
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiSurface(
+            modifier = modifier,
+            color = if (error) p.errorContainer else p.surfaceContainer,
+            contentColor = if (error) p.onErrorContainer else p.onSurface,
+        ) { Column(Modifier.padding(12.dp), content = content) }
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         MiuixCard(
             modifier = modifier,
             insideMargin = PaddingValues(12.dp),
@@ -408,8 +492,11 @@ internal fun IndexStatusStrip(text: String, scanning: Boolean) {
 
 @Composable
 internal fun SearchProgress(modifier: Modifier, height: Dp) {
-    if (LocalUiMode.current == DesignStyle.MIUIX) MiuixProgress(modifier = modifier, height = height)
-    else LinearProgressIndicator(modifier = modifier.height(height))
+    when (LocalUiMode.current) {
+        DesignStyle.MOCHI -> MochiProgressBar(modifier = modifier, height = height)
+        DesignStyle.MIUIX -> MiuixProgress(modifier = modifier, height = height)
+        DesignStyle.MATERIAL -> LinearProgressIndicator(modifier = modifier.height(height))
+    }
 }
 
 fun formatSize(bytes: Long): String = when {

@@ -3,6 +3,7 @@ package com.masgzy.anything.ui
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -38,12 +39,17 @@ import com.masgzy.anything.data.SearchSortKey
 import com.masgzy.anything.data.SortDirection
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
+import kotlinx.collections.immutable.toImmutableList
 import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
 import top.yukonga.miuix.kmp.basic.IconButton as MiuixIconButton
 import top.yukonga.miuix.kmp.basic.RadioButton as MiuixRadioButton
 import top.yukonga.miuix.kmp.basic.TabRow as MiuixTabRow
 import top.yukonga.miuix.kmp.basic.Text as MiuixText
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.basic.MochiButton
+import ui.feice.mochi.basic.MochiButtonStyle
+import ui.feice.mochi.basic.MochiRadioButton
+import ui.feice.mochi.basic.MochiSegmentedControl
 
 @get:StringRes
 private val SearchSortKey.labelRes: Int
@@ -76,7 +82,17 @@ internal fun SearchSort.label(): String {
 internal fun SearchSortMenu(current: SearchSort, onSelect: (SearchSort) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     val label = stringResource(R.string.search_sort_current, current.label())
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiButton(
+            onClick = { expanded = true },
+            style = MochiButtonStyle.Tonal,
+            minHeight = 36.dp,
+            contentPadding = PaddingValues(horizontal = 12.dp),
+        ) {
+            AppText(label, style = searchCaptionStyle(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            MochiPageIcon(R.drawable.ic_expand_more, modifier = Modifier.size(18.dp))
+        }
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         val colors = MiuixTheme.colorScheme
         MiuixIconButton(
             onClick = { expanded = true },
@@ -112,11 +128,11 @@ internal fun SearchSortMenu(current: SearchSort, onSelect: (SearchSort) -> Unit)
 /** 搜索三页签和设置共用，选择即时生效。 */
 @Composable
 internal fun SearchSortSheet(current: SearchSort, onSelect: (SearchSort) -> Unit, onDismiss: () -> Unit) {
-    val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val mode = LocalUiMode.current
     AppSheet(onDismissRequest = onDismiss) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-                .padding(start = 20.dp, end = 20.dp, top = if (miuix) 16.dp else 0.dp, bottom = 24.dp),
+                .padding(start = 20.dp, end = 20.dp, top = if (mode == DesignStyle.MATERIAL) 0.dp else 16.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -136,8 +152,11 @@ internal fun SearchSortSheet(current: SearchSort, onSelect: (SearchSort) -> Unit
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                if (miuix) MiuixRadioButton(selected = checked, onClick = null)
-                                else RadioButton(selected = checked, onClick = null)
+                                when (mode) {
+                                    DesignStyle.MOCHI -> MochiRadioButton(selected = checked, onClick = null)
+                                    DesignStyle.MIUIX -> MiuixRadioButton(selected = checked, onClick = null)
+                                    DesignStyle.MATERIAL -> RadioButton(selected = checked, onClick = null)
+                                }
                                 AppText(stringResource(key.labelRes))
                             }
                         }
@@ -157,7 +176,14 @@ internal fun SearchSortSheet(current: SearchSort, onSelect: (SearchSort) -> Unit
 @Composable
 private fun SortDirectionControl(current: SortDirection, onSelect: (SortDirection) -> Unit) {
     val directions = SortDirection.entries
-    if (LocalUiMode.current == DesignStyle.MIUIX) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiSegmentedControl(
+            selectedIndex = current.ordinal,
+            onSelect = { if (it != current.ordinal) onSelect(directions[it]) },
+            items = directions.map { stringResource(it.labelRes) }.toImmutableList(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    } else if (LocalUiMode.current == DesignStyle.MIUIX) {
         MiuixTabRow(
             tabs = directions.map { stringResource(it.labelRes) },
             selectedTabIndex = current.ordinal,

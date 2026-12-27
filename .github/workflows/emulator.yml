@@ -253,6 +253,24 @@ jobs:
             echo "警告：未能导航到设计风格行，跳过 Miuix 截图（人工复核回退）"
           fi
 
+          # ④ Mochi：从上一个风格进入，确认切换后仍停留在设置，再开启玻璃。
+          # 只在匹配到实际控件时操作，避免把其他页面误标为 Mochi 截图。
+          if tap_text "设计风格" && tap_text "Mochi · 麻薯"; then
+            sleep 3
+            adb shell pidof "$PKG" > /dev/null || { echo "切换 Mochi 后进程退出"; exit 1; }
+            adb shell input swipe $((W/2)) $((H*72/100)) $((W/2)) $((H*37/100)) 550
+            sleep 2
+            if tap_text "液态玻璃底栏"; then
+              sleep 4
+              adb shell pidof "$PKG" > /dev/null || { echo "开启 Mochi 玻璃后进程退出"; exit 1; }
+              adb exec-out screencap -p > anything-emulator-mochi-glass.png
+            else
+              echo "::warning::未定位到 Mochi 玻璃开关，跳过截图"
+            fi
+          else
+            echo "::warning::未定位到 Mochi 设计选项，跳过截图"
+          fi
+
           # 卸干净冒烟安装：UTP 重装时避免与 adb 直装包做签名比对
           # （INSTALL_FAILED_UPDATE_INCOMPATIBLE，四跑实证），让 UTP 全新装
           adb uninstall "$PKG"
@@ -290,7 +308,7 @@ jobs:
 
       # ---------- 产物 ----------
 
-      # v7 的 archive: false 仅支持单文件，两张截图分两个 step 直传
+      # v7 的 archive: false 仅支持单文件，每张截图单独直传
       - name: 上传主界面截图（直传）
         if: always()
         uses: actions/upload-artifact@v7
@@ -311,6 +329,13 @@ jobs:
         with:
           archive: false
           path: anything-emulator-settings-miuix.png
+
+      - name: 上传 Mochi 玻璃底栏截图（直传）
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: anything-emulator-mochi-glass.png
 
       - name: 上传 debug 对照截图（直传）
         if: always()

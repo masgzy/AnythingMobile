@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.semantics
@@ -31,6 +32,11 @@ import top.yukonga.miuix.kmp.basic.HsvValueSlider
 import top.yukonga.miuix.kmp.basic.Text as MiuixText
 import top.yukonga.miuix.kmp.basic.TextField as MiuixTextField
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import ui.feice.mochi.basic.MochiSheetDetent
+import ui.feice.mochi.basic.rememberMochiSheetState
+import ui.feice.mochi.list.MochiListLeadingStyle
+import ui.feice.mochi.list.MochiListRow
+import ui.feice.mochi.picker.MochiColorPickerSheet
 import kotlin.math.roundToInt
 
 private data class Hsv(val hue: Float, val saturation: Float, val value: Float) {
@@ -44,6 +50,25 @@ private fun Int.toHsv(): Hsv {
 }
 
 internal fun hexOf(argb: Int): String = "#%06X".format(argb and 0xFFFFFF)
+
+/** Mochi 自带色谱、HSB/RGB 滑块和十六进制输入；种子色始终不透明。 */
+@Composable
+internal fun MochiRoleColorRow(
+    title: String,
+    argb: Int,
+    onChange: (Int) -> Unit,
+    swatch: @Composable () -> Unit,
+) {
+    val picker = rememberMochiSheetState(initial = MochiSheetDetent.Large)
+    MochiListRow(
+        title = title, value = hexOf(argb), chevron = true, onClick = { picker.show() },
+        leading = swatch, leadingStyle = MochiListLeadingStyle.Tile,
+    )
+    MochiColorPickerSheet(
+        state = picker, title = title, color = Color(argb), supportsAlpha = false,
+        onColorChange = { color -> onChange(color.toArgb()) },
+    )
+}
 
 private fun parseHexColor(input: String): Int? {
     val hex = input.removePrefix("#")

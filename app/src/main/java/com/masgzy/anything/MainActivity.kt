@@ -1,6 +1,5 @@
 package com.masgzy.anything
 
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -44,20 +43,17 @@ import com.masgzy.anything.log.AppLogger
 import com.masgzy.anything.ui.AppConfirmDialog
 import com.masgzy.anything.ui.DirectoryScreen
 import com.masgzy.anything.ui.FloatingBottomBar
-import com.masgzy.anything.ui.FloatingBottomBarMode
 import com.masgzy.anything.ui.LocalFloatingBarPadding
 import com.masgzy.anything.ui.SearchScreen
 import com.masgzy.anything.ui.SettingsScreen
 import com.masgzy.anything.ui.SyntaxHelpScreen
 import com.masgzy.anything.ui.UpdateSheet
 import com.masgzy.anything.ui.WelcomeScreen
-import com.masgzy.anything.ui.liquid.rememberCompatGlassSource
 import com.masgzy.anything.ui.log.LogScreen
+import com.masgzy.anything.ui.rememberBottomBarLayers
 import com.masgzy.anything.ui.theme.AnythingTheme
 import com.masgzy.anything.ui.theme.uiPalette
 import kotlinx.coroutines.launch
-import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 
 /**
  * 应用入口：主题（外观设置实时生效）+ 底栏三 tab（搜索/目录/设置）+ 首次引导页。
@@ -100,8 +96,7 @@ private fun Root(
     onRequestAllFiles: () -> Unit,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    // pager 状态提升到主题之外（alpha30）：AnythingTheme 的 MD3/Miuix 两分支
-    // 组合树形状不同（MiuixTheme 包装层出现/消失），风格切换会重建主题内
+    // pager 状态提升到主题之外：各风格的主题包装层不同，切换时会重建主题内
     // 的全部 remember 状态 —— 不提升的话切风格会被甩回搜索页
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
     val activityContext = LocalContext.current as? android.app.Activity
@@ -195,15 +190,8 @@ private fun MainShell(
         derivedStateOf { pagerState.settledPage }
     }
 
-    val mode = FloatingBottomBarMode.resolve(settings, Build.VERSION.SDK_INT)
-    // miuix-blur 的普通磨砂也需要 RuntimeShader，兼容模式不创建其取样源。
     val surface = uiPalette().surface
-    val backdrop = if (mode.usesAgsl) {
-        rememberLayerBackdrop { drawRect(surface); drawContent() }
-    } else {
-        null
-    }
-    val compatSource = if (mode == FloatingBottomBarMode.CompatGlass) rememberCompatGlassSource() else null
+    val layers = rememberBottomBarLayers(settings, surface)
 
     // —— 底栏占位实测（NPatch dynamicFloatingBottomBarPadding 同款）——
     val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -227,15 +215,7 @@ private fun MainShell(
         // —— 内容层（玻璃 backdrop 的录制源；教程页打开时底栏隐藏，Pager 仍在栈底）——
         HorizontalPager(
             state = pagerState,
-            modifier = Modifier
-                .fillMaxSize()
-                .then(
-                    when {
-                        compatSource != null -> compatSource.capture(surface)
-                        backdrop != null -> Modifier.layerBackdrop(backdrop)
-                        else -> Modifier
-                    },
-                ),
+            modifier = Modifier.fillMaxSize().then(layers.pageModifier),
         ) { page ->
             when (page) {
                 1 -> DirectoryScreen(viewModel)
@@ -309,9 +289,7 @@ private fun MainShell(
                     scope.launch { pagerState.animateScrollToPage(index) }
                 },
                 floating = settings.showPaginator,
-                mode = mode,
-                backdrop = backdrop,
-                compatSource = compatSource,
+                layers = layers,
                 onBarHeight = onBarHeight,
             )
         }

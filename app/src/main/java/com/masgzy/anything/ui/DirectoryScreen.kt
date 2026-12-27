@@ -6,7 +6,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,6 +36,9 @@ import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 import top.yukonga.miuix.kmp.basic.HorizontalDivider as MiuixDivider
 import top.yukonga.miuix.kmp.basic.SmallTitle as MiuixSmallTitle
 import top.yukonga.miuix.kmp.basic.TextButton as MiuixTextButton
+import ui.feice.mochi.list.MochiListCard
+import ui.feice.mochi.list.MochiListSection
+import ui.feice.mochi.list.MochiListSectionHeader
 
 /** Shared directory state and actions; the rows, cards and controls use each selected design toolkit. */
 @Composable
@@ -49,6 +51,7 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
     val externalCount by viewModel.externalCount.collectAsStateWithLifecycle()
     val scanning = repoState.phase != ScanPhase.IDLE
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
+    val mochi = LocalUiMode.current == DesignStyle.MOCHI
     var pickerError by rememberSaveable { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
@@ -92,23 +95,21 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                 }
             }
             item(key = "scope") {
-                DirectorySection("索引范围") {
-                    Column(Modifier.selectableGroup()) {
-                        DirectoryScopeRow(
-                            "全盘 + 目录", "扫描共享存储，并补充收录已授权的虚拟目录。",
-                            settings.indexScope == IndexScope.FULL_DISK_AND_DIRS,
-                        ) { viewModel.setIndexScope(IndexScope.FULL_DISK_AND_DIRS) }
-                        DirectoryDivider()
-                        DirectoryScopeRow(
-                            "仅目录", "只索引已授权的目录，其余存储位置不参与搜索。",
-                            settings.indexScope == IndexScope.DIRS_ONLY,
-                        ) { viewModel.setIndexScope(IndexScope.DIRS_ONLY) }
-                        DirectoryDivider()
-                        DirectoryScopeRow(
-                            "仅全盘", "扫描整个共享存储；下方目录仅作授权记录。",
-                            settings.indexScope == IndexScope.FULL_DISK_ONLY,
-                        ) { viewModel.setIndexScope(IndexScope.FULL_DISK_ONLY) }
-                    }
+                DirectorySection("索引范围", Modifier.selectableGroup()) {
+                    DirectoryScopeRow(
+                        "全盘 + 目录", "扫描共享存储，并补充收录已授权的虚拟目录。",
+                        settings.indexScope == IndexScope.FULL_DISK_AND_DIRS,
+                    ) { viewModel.setIndexScope(IndexScope.FULL_DISK_AND_DIRS) }
+                    DirectoryDivider()
+                    DirectoryScopeRow(
+                        "仅目录", "只索引已授权的目录，其余存储位置不参与搜索。",
+                        settings.indexScope == IndexScope.DIRS_ONLY,
+                    ) { viewModel.setIndexScope(IndexScope.DIRS_ONLY) }
+                    DirectoryDivider()
+                    DirectoryScopeRow(
+                        "仅全盘", "扫描整个共享存储；下方目录仅作授权记录。",
+                        settings.indexScope == IndexScope.FULL_DISK_ONLY,
+                    ) { viewModel.setIndexScope(IndexScope.FULL_DISK_ONLY) }
                 }
             }
             item(key = "dirs") {
@@ -164,6 +165,10 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                             text = "增量扫描", onClick = incrementalScan, enabled = !scanning,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                    } else if (mochi) {
+                        AppTextButton(onClick = incrementalScan, enabled = !scanning, modifier = Modifier.fillMaxWidth()) {
+                            AppText("增量扫描")
+                        }
                     } else {
                         OutlinedButton(onClick = incrementalScan, enabled = !scanning, modifier = Modifier.fillMaxWidth()) {
                             AppText("增量扫描")
@@ -190,10 +195,15 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun DirectorySection(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        DirectoryHeading(title)
-        DirectoryCard(content = content)
+private fun DirectorySection(title: String, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    if (LocalUiMode.current == DesignStyle.MOCHI) {
+        // Keep rows as direct children so Mochi can align separators with the text.
+        MochiListSection(modifier = modifier, header = title, content = content)
+    } else {
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            DirectoryHeading(title)
+            DirectoryCard(content = content)
+        }
     }
 }
 
@@ -201,6 +211,8 @@ private fun DirectorySection(title: String, content: @Composable ColumnScope.() 
 private fun DirectoryHeading(title: String) {
     if (LocalUiMode.current == DesignStyle.MIUIX) {
         MiuixSmallTitle(text = title)
+    } else if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiListSectionHeader(title)
     } else {
         AppText(title, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
@@ -208,15 +220,16 @@ private fun DirectoryHeading(title: String) {
 }
 
 @Composable
-internal fun DirectoryCard(content: @Composable ColumnScope.() -> Unit) {
+internal fun DirectoryCard(content: @Composable () -> Unit) {
     if (LocalUiMode.current == DesignStyle.MIUIX) {
-        MiuixCard(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp), content = content)
+        MiuixCard(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) { content() }
+    } else if (LocalUiMode.current == DesignStyle.MOCHI) {
+        MochiListCard(content = content)
     } else {
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-            content = content,
-        )
+        ) { content() }
     }
 }
 
