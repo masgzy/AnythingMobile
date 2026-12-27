@@ -7,21 +7,60 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.click
 import androidx.compose.ui.unit.dp
 import androidx.test.filters.SdkSuppress
+import com.masgzy.anything.ui.FloatingBottomBarMode
+import com.masgzy.anything.ui.FloatingGlassBottomBar
+import com.masgzy.anything.ui.FloatingGlassBottomBarLabel
 import com.masgzy.anything.ui.liquid.rememberCompatGlassSource
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
 class CompatGlassTest {
     @get:Rule val rule = createAndroidComposeRule<DiagActivity>()
+
+    @Test
+    fun longPressDragPreviewsUntilReleaseAndTapSwitchesBack() {
+        val selected = mutableStateOf(0)
+        val changes = mutableListOf<Int>()
+        rule.setContent {
+            val source = rememberCompatGlassSource()
+            Box(Modifier.size(280.dp, 128.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.matchParentSize().then(source.capture(Color.LightGray)))
+                FloatingGlassBottomBar(
+                    items = listOf("搜索", "目录", "设置"),
+                    modifier = Modifier.testTag("bar"),
+                    selectedIndex = { selected.value },
+                    onSelected = { selected.value = it; changes.add(it) },
+                    mode = FloatingBottomBarMode.CompatGlass,
+                    backdrop = null,
+                    compatSource = source,
+                    iconContent = { _, _, _ -> },
+                    labelContent = { item, _ -> FloatingGlassBottomBarLabel(item) },
+                )
+            }
+        }
+        val bar = rule.onNodeWithTag("bar")
+        bar.performTouchInput { down(Offset(width * 0.18f, center.y)) }
+        rule.mainClock.advanceTimeBy(800L)
+        bar.performTouchInput { moveTo(Offset(width * 0.82f, center.y)) }
+        rule.runOnIdle { assertTrue(changes.isEmpty()) }
+        bar.performTouchInput { up() }
+        rule.runOnIdle { assertEquals(listOf(2), changes) }
+        bar.performTouchInput { click(center) }
+        rule.runOnIdle { assertEquals(listOf(2, 1), changes) }
+    }
 
     @Test
     @SdkSuppress(minSdkVersion = 26) // captureToImage 使用 PixelCopy

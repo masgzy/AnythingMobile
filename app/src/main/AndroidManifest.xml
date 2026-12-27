@@ -2,8 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- miuix-blur 声明 minSdk 33，仅在 API 33+ 的 AGSL 路径使用。
-         API 24–32 的液态玻璃使用独立的 Compose 图层，不调用 miuix-blur。 -->
+    <!-- miuix-blur 的着色器路径仅用于 API 33+。兼容模式只复用其 SensorManager
+         倾斜监听，模糊和折射由独立的 Compose 图层绘制。 -->
     <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />
 
     <!-- INTERNET 权限仅用于一项功能：检查更新（GitHub Releases API，alpha24 起）。

@@ -1,3 +1,4 @@
+import com.android.build.api.variant.FilterConfiguration
 import java.util.Properties
 
 plugins {
@@ -123,6 +124,16 @@ android {
     // 无 Robolectric 时让 Log 方法返回默认值而非抛 "not mocked"
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+}
+
+// 仅精简 Android CI 的独立 APK；不设置 abiFilters，通用包仍需包含三种引擎库。
+if (providers.gradleProperty("compactCi").orNull == "true") {
+    androidComponents.onVariants(androidComponents.selector().withBuildType("ci")) { variant ->
+        variant.outputs.forEach { output ->
+            val abi = output.filters.singleOrNull { it.filterType == FilterConfiguration.FilterType.ABI }
+            if (abi != null && abi.identifier != "arm64-v8a") output.enabled.set(false)
+        }
     }
 }
 

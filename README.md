@@ -85,10 +85,10 @@ alpha20 起搜索引擎内核由 Go（bleve + gse，经 gomobile 打包）整体
 
 ### 体验版（CI 构建）
 
-每一次代码提交都会自动构建最新版本：
+主分支每次提交默认构建 4 个 CI 体验包，PR 只运行检查，不上传安装包：
 
 1. 前往 [Actions · Android CI](https://github.com/masgzy/AnythingMobile/actions/workflows/ci.yml)；
-2. 点开最新一次成功的运行，在 **Artifacts** 区域选择一个 APK。主分支体验版选 `ci`，调试版选 `debug`；`standard` 为标准版，`offline` 为离线版。架构按上表选择，不确定就选 `universal`；
+2. 点开最新一次成功的主分支运行，在 **Artifacts** 区域选择一个 APK。`standard` 为标准版，`offline` 为离线版；现代手机选 `arm64-v8a`，32 位手机、模拟器或不确定架构时选 `universal`；
 3. 允许"安装未知来源应用"后安装。下载得到的就是 APK 本体，无需解压。
 
 ## 三步上手

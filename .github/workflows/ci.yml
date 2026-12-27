@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build:
-    name: Rust tests + Debug and CI APKs
+    name: Tests + arm64-v8a and universal CI APKs
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -43,6 +43,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Build Rust engine libraries
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           chmod +x engine/build-so.sh
           ./engine/build-so.sh
@@ -55,16 +56,9 @@ jobs:
           restore-keys: gradle-${{ runner.os }}-
       - name: Kotlin unit tests
         run: ./gradlew :app:testStandardDebugUnitTest --no-daemon
-      - name: Build Debug APKs
-        run: ./gradlew :app:assembleDebug --no-daemon
-      - name: Upload standard Debug APKs
-        uses: ./.github/actions/upload-apks
-        with:
-          directory: app/build/outputs/apk/standard/debug
-      - name: Upload offline Debug APKs
-        uses: ./.github/actions/upload-apks
-        with:
-          directory: app/build/outputs/apk/offline/debug
+      - name: Check offline flavor without signing secrets
+        if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+        run: ./gradlew :app:compileOfflineCiKotlin --no-daemon
       - name: Restore CI-only signing key
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
@@ -87,7 +81,18 @@ jobs:
           } > keystore.properties
       - name: Build CI APKs
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        run: ./gradlew :app:assembleStandardCi :app:assembleOfflineCi --no-daemon
+        run: |
+          ./gradlew :app:assembleStandardCi :app:assembleOfflineCi -PcompactCi=true --no-daemon
+          for flavor in standard offline; do
+            dir="app/build/outputs/apk/$flavor/ci"
+            apks=("$dir"/*.apk)
+            test "${#apks[@]}" -eq 2
+            # 精简的是独立包，不能让通用包缺少 32 位或模拟器引擎。
+            entries=$(jar tf "$dir"/*universal*.apk)
+            for abi in arm64-v8a armeabi-v7a x86_64; do
+              grep -Fxq "lib/$abi/libanything.so" <<< "$entries"
+            done
+          done
       - name: Upload standard CI APKs
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/upload-apks

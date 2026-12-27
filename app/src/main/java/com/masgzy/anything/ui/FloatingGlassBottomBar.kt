@@ -17,7 +17,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.shadow.Shadow
@@ -89,7 +89,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import com.masgzy.anything.data.AppSettings
 import com.masgzy.anything.ui.liquid.CompatGlassSource
-import com.masgzy.anything.ui.liquid.glassRim
+import com.masgzy.anything.ui.liquid.GlassMotion
 import com.masgzy.anything.ui.liquid.InnerShadow
 import com.masgzy.anything.ui.liquid.innerShadow
 import com.masgzy.anything.ui.liquid.lens
@@ -444,7 +444,19 @@ internal fun <T> FloatingGlassBottomBar(
         }
 
     // Resolve tilt in the draw phase instead of recomposing the tab tree on every sensor update.
-    val tilt = if (isLiquidGlassMode && dynamicGravityHighlight) rememberDeviceTilt() else null
+    // 传感器本身只用 SensorManager，不创建 RuntimeShader。
+    val tilt = if ((isLiquidGlassMode || compat != null) && dynamicGravityHighlight) rememberDeviceTilt() else null
+    val motion = remember(dampedDragAnimation, tilt, isLtr) {
+        GlassMotion(dampedDragAnimation, tilt, isLtr) { tabWidthPx }
+    }
+    val baseTransform: GraphicsLayerScope.() -> Unit = {
+        scaleX = motion.baseScale(size.width, density = this.density)
+        scaleY = scaleX
+    }
+    val pillTransform: GraphicsLayerScope.() -> Unit = {
+        scaleX = motion.scaleX
+        scaleY = motion.scaleY
+    }
     val iosIndicatorSpecular = if (isLiquidGlassMode) remember { indicatorSpecular() } else null
     val baseHighlight = if (iosIndicatorSpecular != null) {
         rememberGravityRotatedHighlight(iosIndicatorSpecular, tilt, extraDegrees = -45f)
@@ -480,7 +492,7 @@ internal fun <T> FloatingGlassBottomBar(
                     )
                     .then(
                         if (compat != null) {
-                            compat.glass(containerColor, isInDark)
+                            compat.glass(containerColor, isInDark, motion, baseTransform)
                         } else if (isLiquidGlassMode) {
                             Modifier.drawBackdrop(
                                 backdrop = backdrop,
@@ -496,12 +508,7 @@ internal fun <T> FloatingGlassBottomBar(
                                     }
                                 },
                                 highlight = { baseHighlight?.value?.copy(alpha = 0.75f) },
-                                layerBlock = {
-                                    val width = size.width.coerceAtLeast(1f)
-                                    val s = lerp(1f, 1f + 16.dp.toPx() / width, dampedDragAnimation.pressProgress)
-                                    scaleX = s
-                                    scaleY = s
-                                },
+                                layerBlock = baseTransform,
                                 onDrawSurface = { drawRect(containerColor) },
                             )
                         } else if (isBlurMode) {
@@ -596,13 +603,7 @@ internal fun <T> FloatingGlassBottomBar(
                                 }
                             },
                             highlight = { pillHighlight?.value?.copy(alpha = dampedDragAnimation.pressProgress) },
-                            layerBlock = {
-                                scaleX = dampedDragAnimation.scaleX
-                                scaleY = dampedDragAnimation.scaleY
-                                val velocity = dampedDragAnimation.velocity / 10f
-                                scaleX /= 1f - (velocity * 0.75f).fastCoerceIn(-0.2f, 0.2f)
-                                scaleY *= 1f - (velocity * 0.25f).fastCoerceIn(-0.2f, 0.2f)
-                            },
+                            layerBlock = pillTransform,
                             onDrawSurface = {
                                 if (!isGlassTransparent) {
                                     val progress = dampedDragAnimation.pressProgress
@@ -631,19 +632,24 @@ internal fun <T> FloatingGlassBottomBar(
                         .graphicsLayer {
                             val progressOffset = dampedDragAnimation.value * tabWidthPx
                             translationX = if (isLtr) progressOffset + panelOffset else -progressOffset + panelOffset
-                            if (compat != null) {
-                                scaleX = lerp(1f, 1.10f, dampedDragAnimation.pressProgress)
-                                scaleY = lerp(1f, 1.12f, dampedDragAnimation.pressProgress)
-                            }
                         }
-                        .clip(pillShape)
-                        .then(if (compat != null) Modifier.border(1.dp, glassRim(isInDark), pillShape) else Modifier)
-                        .background(colors.indicatorColor.copy(alpha = 0.15f), pillShape)
+                        .then(
+                            if (compat != null) {
+                                Modifier.graphicsLayer(pillTransform).then(compat.indicator(motion, isInDark))
+                            } else {
+                                Modifier.clip(pillShape).background(colors.indicatorColor.copy(alpha = 0.15f), pillShape)
+                            }
+                        )
                         .height(56.dp)
                         .width(tabWidthDp),
                     contentAlignment = Alignment.CenterStart
                 ) {
-                    CompositionLocalProvider(LocalFloatingBottomBarContentColor provides colors.activeContentColor) {
+                    CompositionLocalProvider(
+                        LocalFloatingBottomBarContentColor provides colors.activeContentColor,
+                        LocalFloatingBottomBarTabScale provides {
+                            if (compat == null) 1f else lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
+                        },
+                    ) {
                         Row(
                             Modifier
                                 .clearAndSetSemantics {}

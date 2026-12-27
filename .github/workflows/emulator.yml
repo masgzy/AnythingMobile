@@ -176,15 +176,6 @@ jobs:
           '
           echo "开机完成：Android $(adb shell getprop ro.build.version.release | tr -d '\r')"
 
-      # 首启会进欢迎页引导授权，提前授掉，冒烟直达主界面
-      - name: 预授权存储权限
-        run: |
-          export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          adb shell pm grant "$PKG" android.permission.READ_EXTERNAL_STORAGE || true
-          # Android 11+ 全盘访问走 appops（部分版本需要 --uid 形式，两条都发）
-          adb shell appops set "$PKG" MANAGE_EXTERNAL_STORAGE allow || true
-          adb shell appops set --uid "$PKG" MANAGE_EXTERNAL_STORAGE allow || true
-
       - name: 冒烟：安装 CI / Debug APK 并启动主界面
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
@@ -192,6 +183,9 @@ jobs:
           APK=$(ls "app/build/outputs/apk/standard/$APK_CHANNEL"/*universal*.apk | head -1)
           echo "安装 $APK"
           adb install -r -t "$APK"
+          # 安装后才有 UID，首次启动前授予存储权限。
+          adb shell pm grant "$PKG" android.permission.READ_EXTERNAL_STORAGE
+          adb shell appops set --uid "$PKG" MANAGE_EXTERNAL_STORAGE allow
           adb logcat -c
           adb shell am start -W -n "$PKG/com.masgzy.anything.MainActivity" | tee /tmp/am-start.txt
           grep -q "Status: ok" /tmp/am-start.txt || { echo "am start 启动失败"; exit 1; }
@@ -261,8 +255,7 @@ jobs:
 
           # 卸干净冒烟安装：UTP 重装时避免与 adb 直装包做签名比对
           # （INSTALL_FAILED_UPDATE_INCOMPATIBLE，四跑实证），让 UTP 全新装
-          adb uninstall "$PKG" || true
-          adb uninstall "$PKG.test" || true
+          adb uninstall "$PKG"
 
           # —— debug 包对照（图标空白诊断）：若 debug 下图标正常而 release
           # 空白，则问题在 R8/资源优化链路；若 debug 也空白，则是代码问题。
@@ -277,8 +270,9 @@ jobs:
           sleep 4
           adb exec-out screencap -p > anything-emulator-debug.png
           ls -lh anything-emulator-debug.png
-          adb uninstall "$PKG" || true
-          adb uninstall "$PKG.test" || true
+          # 对照包始终是 Debug，主分支此时的 $PKG 仍然指向 .ci。
+          # 这里必须卸载真实包名，否则 UTP 安装时可能遇到旧签名。
+          adb uninstall com.masgzy.anything
 
       # ActivityScenario 启动链路回归（app/src/androidTest/AppLaunchTest.kt）
       # alpha26 flavor 化后任务名带渠道：connected<Channel>DebugAndroidTest
