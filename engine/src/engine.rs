@@ -24,10 +24,11 @@ use std::time::{Duration, Instant};
 use crate::callback::{ListenerSlot, ParserSlot};
 use crate::error::{EngineError, EngineResult};
 use crate::fts::ContentStore;
-use crate::nameindex::NameIndex;
+use crate::nameindex::{Change, NameIndex};
 use crate::parsequeue::{ParsePool, parse_workers_for};
 use crate::persist::SaveGate;
-use crate::query::parse_query;
+use crate::query::{HitFilter, parse_query};
+use crate::search_page::{PageRequest, PageResponse, Tab};
 use crate::types::{IngestEntry, SearchResponse, Stats, now_millis};
 use crate::walker::{self, DirRecord, FileRecord, WalkHooks};
 
@@ -80,6 +81,10 @@ pub struct EngineImpl {
     ext_lock: RwLock<()>,
     content: Arc<ContentStore>,
     save_gate: Arc<SaveGate>,
+    // 取消轮可能已改变内存索引；下一次成功扫描即使没有新变化也必须写回。
+    snapshot_dirty: AtomicBool,
+    // 扫描中断后，外部更新和删除也不能让半份主表覆盖上次完整快照。
+    incomplete_scan: AtomicBool,
 
     // ---- 扫描状态机 ----
     cancel: AtomicBool,
@@ -97,13 +102,6 @@ pub struct EngineImpl {
     /// 宿主回调未送达次数（alpha23 诊断字段：Rust→Kotlin 方向 call_method
     /// 失败 —— 典型因 release 构建混淆了回调接口。随 stats.host_cb_errors 暴露）。
     host_cb_err: AtomicI64,
-
-    // ---- 增量扫描 seen 表（Go recordSeen 同语义）----
-    seen: Mutex<Option<HashSet<String>>>,
-
-    /// 当前扫描轮次的解析池（Go `e.pp` 同位：beginScanCycle 创建、
-    /// 仅本轮扫描内有效；跨线程可见 —— 入队发生在遍历 worker 线程）。
-    pp: Mutex<Option<Arc<ParsePool>>>,
 
     // ---- 宿主回调 ----
     listener: RwLock<Option<Arc<ListenerSlot>>>,
@@ -155,6 +153,8 @@ impl EngineImpl {
             ext_lock: RwLock::new(()),
             content,
             save_gate: Arc::new(SaveGate::new()),
+            snapshot_dirty: AtomicBool::new(false),
+            incomplete_scan: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             scanning: AtomicBool::new(false),
             first_build: AtomicBool::new(false),
@@ -166,8 +166,6 @@ impl EngineImpl {
             docs_found: AtomicI64::new(0),
             docs_indexed: AtomicI64::new(0),
             host_cb_err: AtomicI64::new(0),
-            seen: Mutex::new(None),
-            pp: Mutex::new(None),
             listener: RwLock::new(None),
             ext_parser: RwLock::new(None),
             search_cache: Mutex::new(Vec::new()),
@@ -227,7 +225,7 @@ impl EngineImpl {
 
         // 等待上一次快照落盘完成（Go saveWG.Wait 同款：保证本次扫描期间
         // 无并发写盘，也避免"保存的是扫描进行到一半的状态"）
-        self.save_gate.wait();
+        self.wait_for_writes();
 
         // beginScanCycle 同款复位
         self.cancel.store(false, Ordering::Relaxed);
@@ -244,14 +242,6 @@ impl EngineImpl {
             self.content.reset();
             self.first_build.store(true, Ordering::Relaxed);
         }
-        {
-            let mut seen = self.seen.lock().unwrap();
-            *seen = if opt.mode == "incremental" {
-                Some(HashSet::with_capacity(self.names.count() as usize + 1024))
-            } else {
-                None
-            };
-        }
         self.reset_counters();
 
         let mode = opt.mode;
@@ -267,9 +257,11 @@ impl EngineImpl {
                 // 只保护调用线程，覆盖不到这条自建线程）。
                 let engine_for_run = Arc::clone(&engine);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    engine_for_run.run_scan(mode, roots)
+                    engine_for_run.run_scan(mode, roots, opt.keep_saf)
                 }));
                 if result.is_err() {
+                    engine.incomplete_scan.store(true, Ordering::Release);
+                    engine.snapshot_dirty.store(true, Ordering::Release);
                     engine.scanning.store(false, Ordering::Release);
                     engine.notify_error("scan", "core: 扫描发生内部错误，本轮索引已中止");
                     let stats = engine.current_stats(true);
@@ -281,6 +273,8 @@ impl EngineImpl {
             Ok(h) => h,
             Err(e) => {
                 // 线程创建失败：必须复位扫描标志，否则后续扫描永远被拒
+                self.incomplete_scan.store(true, Ordering::Release);
+                self.snapshot_dirty.store(true, Ordering::Release);
                 self.scanning.store(false, Ordering::Release);
                 return Err(EngineError::new(format!("core: 扫描线程创建失败: {e}")));
             }
@@ -290,7 +284,7 @@ impl EngineImpl {
     }
 
     /// 扫描线程主体。完成/取消后统一收尾并通知宿主。
-    fn run_scan(self: Arc<Self>, mode: String, roots: Vec<String>) {
+    fn run_scan(self: Arc<Self>, mode: String, roots: Vec<String>, keep_saf: bool) {
         // 测试专用注入点：验证扫描线程的 catch_unwind 兑底（生产代码零影响）
         #[cfg(test)]
         if self.test_panic_in_run_scan.load(Ordering::Relaxed) {
@@ -298,20 +292,19 @@ impl EngineImpl {
         }
         let incremental = mode == "incremental";
 
-        // 解析流水线：遍历只入队，独立 worker 池消费（Go e.pp 同位）
+        // 文件直接在索引槽位上标记本轮访问；目录只在 read_dir 成功后算访问，
+        // 且子线程可能早于父目录的批量入库，故只为目录保留临时路径集。
+        if incremental {
+            self.names.begin_scan();
+        }
+        let dirs_seen = Mutex::new(HashSet::new());
+        let dirs_changed = AtomicBool::new(false);
+        let stale = Mutex::new(Vec::new());
         let pool = Arc::new(ParsePool::new(&self));
-        *self.pp.lock().unwrap() = Some(Arc::clone(&pool));
-
-        // 遍历钩子：批量入索引 + seen 表 + 解析入队 + 节流进度
-        let e_files = Arc::clone(&self);
-        let last_notify = Arc::new(AtomicI64::new(0));
-        let ln = Arc::clone(&last_notify);
-        let on_files = move |files: &[FileRecord]| {
-            e_files.process_file_batch(files, incremental);
-            if incremental {
-                let paths = files.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
-                e_files.record_seen_batch(paths.into_iter());
-            }
+        let ln = AtomicI64::new(0);
+        let e_files = &self;
+        let on_files = |files: &[FileRecord]| {
+            e_files.process_file_batch(files, incremental, &pool, &stale);
             let n = e_files
                 .files
                 .fetch_add(files.len() as i64, Ordering::Relaxed)
@@ -323,22 +316,20 @@ impl EngineImpl {
                 e_files.notify_progress("scan", n);
             }
         };
-        let e_dirs = Arc::clone(&self);
-        let on_dirs = move |dirs: &[DirRecord]| {
-            let recs: Vec<crate::nameindex::NameRecord> = dirs
-                .iter()
-                .map(|d| crate::nameindex::NameRecord {
-                    path: d.path.clone(),
-                    size: 0,
-                    mtime: d.mtime,
-                })
-                .collect();
-            e_dirs.dirs.add_batch(&recs);
+        let on_dirs = |dirs: &[DirRecord]| {
+            let changes = self
+                .dirs
+                .scan_batch(dirs.iter().map(|d| (d.path.as_str(), 0, d.mtime)));
+            if changes.iter().any(|c| *c != Change::Unchanged) {
+                dirs_changed.store(true, Ordering::Relaxed);
+            }
         };
-        let e_visited = Arc::clone(&self);
-        let on_dir_visited = move |path: &Path| {
+        let on_dir_visited = |path: &Path| {
             if incremental {
-                e_visited.record_seen(&path.to_string_lossy());
+                dirs_seen
+                    .lock()
+                    .unwrap()
+                    .insert(path.to_string_lossy().into_owned());
             }
         };
         let e_err = Arc::clone(&self);
@@ -358,190 +349,133 @@ impl EngineImpl {
             walker::traverse(&roots, self.workers, cancel_ref, &hooks)
         };
 
-        // 目录遍历结束后等待解析流水线排空：此刻不再有新任务入队，
-        // run 返回即代表本轮全文解析全部完成，finishScan 的 RemoveExcept
-        // 与快照落盘才能看到完整一致的全文库（取消时快速返回）。
-        pool.run(parse_workers_for(self.workers));
-
-        self.finish_scan(&mode, cancelled);
+        // 跨目录攒成一次 tantivy commit，空文件/超限文件也必须撤销旧正文。
+        self.content.remove_batch(&stale.into_inner().unwrap());
+        if self.docs_found.load(Ordering::Relaxed) != 0 {
+            pool.run(parse_workers_for(self.workers));
+        }
+        let cancelled = cancelled || self.is_cancelled();
+        let mut changed = dirs_changed.load(Ordering::Relaxed);
+        if incremental && !cancelled {
+            let removed = self.names.prune_unseen(keep_saf);
+            let seen = dirs_seen.into_inner().unwrap();
+            changed |= !self
+                .dirs
+                .remove_where(|p| !(seen.contains(p) || keep_saf && p.starts_with("content://")))
+                .is_empty();
+            self.content.remove_missing(&self.names);
+            self.removed.store(removed as i64, Ordering::Relaxed);
+        }
+        self.finish_scan(incremental, cancelled, changed);
     }
 
-    /// 统一收尾（Go finishScan 同序）：增量模式下移除"本次遍历未见到"的
-    /// 已删除条目、复位标志、异步落盘快照、通知完成。
-    /// 接收 `&Arc<Self>`（alpha26）：落盘改为延迟导出变体，闭包需捕获
-    /// 引擎 Arc 在落盘线程内导出记录，避免上万条目同步导出阻塞收尾。
-    fn finish_scan(self: &Arc<Self>, mode: &str, cancelled: bool) {
-        let incremental = mode == "incremental";
-        if incremental && !cancelled {
-            let seen = {
-                match self.seen.lock() {
-                    Ok(g) => g.clone().unwrap_or_default(),
-                    Err(_) => HashSet::new(),
-                }
-            };
-            let removed = self.names.remove_except(&seen);
-            self.dirs.remove_except(&seen);
-            self.content.remove_except(&seen);
-            self.removed.store(removed.len() as i64, Ordering::Relaxed);
-        } else if let Ok(mut seen) = self.seen.lock() {
-            *seen = None;
+    /// 已设置 scanning 后等正在替换外部索引的写者登记完快照，再等保存完成。
+    /// 不持有 ext_lock 等待落盘，否则后台写者无法读外部索引。
+    fn wait_for_writes(&self) {
+        drop(self.ext_lock.read().unwrap());
+        self.save_gate.wait();
+    }
+
+    fn schedule_snapshot(self: &Arc<Self>) {
+        if self.data_dir.is_empty() || self.incomplete_scan.load(Ordering::Acquire) {
+            return;
         }
-        self.scanning.store(false, Ordering::Release);
+        self.snapshot_dirty.store(false, Ordering::Release);
+        let e = Arc::clone(self);
+        crate::persist::spawn_write(Arc::clone(&self.save_gate), move || {
+            let _guard = e.ext_lock.read().unwrap();
+            if crate::persist::save_indexes(
+                &e.data_dir,
+                [&e.names, &e.dirs, &e.ext_names, &e.ext_dirs],
+            )
+            .is_err()
+            {
+                e.snapshot_dirty.store(true, Ordering::Release);
+            }
+        });
+    }
+
+    fn finish_scan(self: &Arc<Self>, incremental: bool, cancelled: bool, dirs_changed: bool) {
         self.invalidate_search_cache(); // 收尾清理后，旧结果一律失效
         // 零变化增量轮跳过落盘（alpha30，对标原版"更新不写盘"语义）：
         // 无新增/更新/删除/补解析且非首建时，快照与上一轮逐字节一致，
         // 重写上万条目（导出+gzip+rename）是纯浪费的 flash 写入与功耗。
         // full 模式与首建（含快照损坏后的静默重建）一律照存。
         let zero_change = incremental
+            && !self.snapshot_dirty.load(Ordering::Acquire)
+            && !dirs_changed
             && !self.first_build.load(Ordering::Relaxed)
             && self.added.load(Ordering::Relaxed) == 0
             && self.updated.load(Ordering::Relaxed) == 0
             && self.removed.load(Ordering::Relaxed) == 0
             && self.docs_indexed.load(Ordering::Relaxed) == 0;
-        // 先注册并启动异步落盘，再通知完成事件：保证宿主看到 OnFinished
-        // 时落盘任务已在册（Go 同款顺序）。记录导出移入落盘线程（alpha26）。
-        if !cancelled && !self.data_dir.is_empty() && !zero_change {
-            let engine = Arc::clone(self);
-            crate::persist::spawn_save_lazy(
-                Arc::clone(&self.save_gate),
-                self.data_dir.clone(),
-                move || {
-                    (
-                        engine.names.export_records(),
-                        engine.dirs.export_records(),
-                        engine.ext_names.export_records(),
-                        engine.ext_dirs.export_records(),
-                    )
-                },
-            );
+        // 门必须早于 scanning=false 登记，否则紧接着的下一轮可能跳过等待。
+        self.incomplete_scan.store(cancelled, Ordering::Release);
+        if cancelled {
+            self.snapshot_dirty.store(true, Ordering::Release);
+        } else if !zero_change {
+            self.schedule_snapshot();
         }
         let stats = self.current_stats(cancelled);
+        self.scanning.store(false, Ordering::Release);
         if let Ok(json) = serde_json::to_string(&stats) {
             self.notify_finished(&json);
         } // 序列化 Stats 不可能失败；防御性静默
     }
 
-    /// 批量处理一组文件（一个目录的直接子文件，Go processFileBatch 直译）：
-    /// 增量模式先用一次读锁批量查重，size/mtime 均未变化的文件直接跳过
-    /// （实现秒级增量重扫）；需要入索引的条目用一次写锁批量插入。
-    /// 可解析文档不在此处同步解析，而是入队解析流水线由独立 worker 消费。
-    fn process_file_batch(&self, files: &[FileRecord], incremental: bool) {
-        if files.is_empty() {
-            return;
-        }
-        struct AddItem {
-            path: String,
-            size: i64,
-            mtime: i64,
-            parse: bool,
-        }
-        let mut adds: Vec<AddItem> = Vec::with_capacity(files.len());
-
-        // 增量模式：一次读锁批量查重（锁竞争热点摊薄，Go 同款）
-        let lookup = if incremental {
-            let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-            Some(self.names.lookup_batch(&paths))
-        } else {
-            None
-        };
-
-        for (i, f) in files.iter().enumerate() {
-            let size = f.size as i64;
-            let mtime = f.mtime;
-            let ext = crate::textutil::ext_of(&f.path);
-
-            if let Some((sizes, mtimes, found)) = &lookup {
-                if found[i] && sizes[i] == size && mtimes[i] == mtime {
-                    // 未变化：仅当名称在索引但全文缺失时补解析（快照不完整兜底）
-                    if is_doc_ext(&ext) && !self.content.has(&f.path) {
-                        self.docs_found.fetch_add(1, Ordering::Relaxed);
-                        if size <= MAX_PARSE_SIZE as i64 && size > 0 {
-                            // 补解析入队由 run_scan 的 pool 承接（见 enqueue_parse）
-                            self.enqueue_parse(&f.path, &ext);
-                        }
-                    }
+    /// walker 的字符串在回调期间有效，仅为真正需要解析/删除正文的条目复制路径。
+    fn process_file_batch(
+        &self,
+        files: &[FileRecord],
+        incremental: bool,
+        pool: &ParsePool,
+        stale: &Mutex<Vec<String>>,
+    ) {
+        let changes = self.names.scan_batch(
+            files
+                .iter()
+                .map(|f| (f.path.as_str(), f.size as i64, f.mtime)),
+        );
+        let (mut added, mut updated) = (0, 0);
+        for (f, change) in files.iter().zip(changes) {
+            match change {
+                Change::Added => added += 1,
+                Change::Updated => updated += 1,
+                Change::Unchanged => (),
+            }
+            let Some((_, suffix)) = f.path.rsplit_once('.') else {
+                continue;
+            };
+            // 只为内置 3/4 字符文档后缀构造归一化字符串。
+            let ext = match suffix.len() {
+                3 | 4 => &f.path[f.path.len() - suffix.len() - 1..],
+                _ => continue,
+            };
+            let lower;
+            let ext = if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+                lower = ext.to_ascii_lowercase();
+                &lower
+            } else {
+                ext
+            };
+            if !is_doc_ext(ext) {
+                continue;
+            }
+            let parsable = f.size > 0 && f.size <= MAX_PARSE_SIZE as u64;
+            if incremental && self.content.has(&f.path) {
+                if change == Change::Unchanged && parsable {
                     continue;
                 }
-                if found[i] {
-                    self.updated.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.added.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-
-            adds.push(AddItem {
-                path: f.path.clone(),
-                size,
-                mtime,
-                parse: is_doc_ext(&ext),
-            });
-        }
-        if adds.is_empty() {
-            return;
-        }
-
-        let records: Vec<crate::nameindex::NameRecord> = adds
-            .iter()
-            .map(|it| crate::nameindex::NameRecord {
-                path: it.path.clone(),
-                size: it.size,
-                mtime: it.mtime,
-            })
-            .collect();
-        self.names.add_batch(&records);
-
-        // 变更/新增文档统一入解析流水线；旧全文的移除**攒批一次 commit**
-        //（alpha26：旧实现逐条 content.remove，N 个变更文档 = N 次 tantivy
-        // commit + reader.reload，Android flash 上单次 commit 可达百毫秒级，
-        // 是增量扫描"明明只改了几个文件却慢 1~2 秒"的主要来源之一。
-        // upsert 语义下解析完成的 add_batch 本就先 delete 后 add，
-        // 预删除只影响瞬时容量计数，攒批后一次性移除即可）。
-        let mut stale_paths: Vec<String> = Vec::new();
-        for it in &adds {
-            if !it.parse {
-                continue;
+                stale.lock().unwrap().push(f.path.clone());
             }
             self.docs_found.fetch_add(1, Ordering::Relaxed);
-            if it.size > MAX_PARSE_SIZE as i64 || it.size == 0 {
-                continue;
+            if parsable {
+                pool.enqueue(&f.path, ext);
             }
-            stale_paths.push(it.path.clone());
-            // 解析交给流水线（入队非阻塞，不拖慢遍历线程）
-            self.enqueue_parse(&it.path, &crate::textutil::ext_of(&it.path));
         }
-        if !stale_paths.is_empty() {
-            self.content.remove_batch(&stale_paths);
-        }
-    }
-
-    /// 当前扫描轮次的解析池入队口（Go e.pp.enqueue 同位；
-    /// 池未就绪/已收尾时静默丢弃 —— 取消路径的合法状态）。
-    fn enqueue_parse(&self, path: &str, ext: &str) {
-        if let Ok(guard) = self.pp.lock()
-            && let Some(pool) = guard.as_ref()
-        {
-            pool.enqueue(path, ext);
-        }
-    }
-
-    fn record_seen(&self, path: &str) {
-        let Ok(mut guard) = self.seen.lock() else {
-            return; // 锁中毒：放弃本次记录，不影响扫描主流程
-        };
-        // 增量模式才有 seen 表（None = full 模式）
-        if let Some(set) = guard.as_mut() {
-            set.insert(path.to_string());
-        }
-    }
-
-    fn record_seen_batch(&self, paths: impl Iterator<Item = String>) {
-        let Ok(mut guard) = self.seen.lock() else {
-            return;
-        };
-        if let Some(set) = guard.as_mut() {
-            for p in paths {
-                set.insert(p);
-            }
+        if incremental {
+            self.added.fetch_add(added, Ordering::Relaxed);
+            self.updated.fetch_add(updated, Ordering::Relaxed);
         }
     }
 
@@ -569,11 +503,48 @@ impl EngineImpl {
 
     // ------------------------------------------------------------ 查询
 
-    /// 搜索文件名、目录名与文档全文，返回 SearchResponse 的 JSON。
-    /// 三类命中合并返回，宿主按 Kind / Matched 字段拆分到不同页签展示；
-    /// 除返回条目外，还通过 total_matches / total_files / total_dirs /
-    /// total_content 上报各类的真实命中总数（不受返回条数上限影响）。
-    /// 支持 M4 搜索语法：type:/dir: 过滤器。
+    /// 查询当前页签。不共用混合查询的 TTL 缓存，翻页始终读取当前索引。
+    pub fn search_page(&self, request_json: &str) -> EngineResult<String> {
+        let start = Instant::now();
+        let req: PageRequest = serde_json::from_str(request_json)
+            .map_err(|e| EngineError::new(format!("core: 分页参数非法: {e}")))?;
+        if !(1..=1000).contains(&req.limit) {
+            return Err(EngineError::new("core: 分页条数应为 1 至 1000"));
+        }
+        let (q, filter) = Self::prepare_search(&req.query, &req.extensions)?;
+        let page = match req.tab {
+            Tab::Content => self.content.search_page(&q, &req, &filter, &self.names),
+            Tab::Name | Tab::Dir => {
+                let _guard = self.ext_lock.read().ok();
+                let (main, ext) = match req.tab {
+                    Tab::Name => (&self.names, &self.ext_names),
+                    _ => (&self.dirs, &self.ext_dirs),
+                };
+                main.search_page(Some(ext), &q, &filter, &req)
+            }
+        };
+        serde_json::to_string(&PageResponse {
+            page,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+        .map_err(|e| EngineError::new(format!("core: {e}")))
+    }
+
+    fn prepare_search(raw: &str, extensions: &[String]) -> EngineResult<(String, HitFilter)> {
+        if raw.trim().is_empty() {
+            return Err(EngineError::new("core: 查询词为空"));
+        }
+        let flt = parse_query(raw.trim());
+        let q = flt.joined_terms();
+        if q.trim().is_empty() {
+            return Err(EngineError::new(
+                r#"core: type:/dir: 过滤需与关键词一起使用，例如 "type:video 音乐""#,
+            ));
+        }
+        Ok((q, HitFilter::new(&flt, extensions)))
+    }
+
+    /// 兼容旧混合查询与四源配额。长词全文总数可能是下界。
     pub fn search(&self, query: &str, limit: i64) -> EngineResult<String> {
         let raw = query.trim();
         if raw.is_empty() {
@@ -592,63 +563,31 @@ impl EngineImpl {
 
         let start = Instant::now();
 
-        // M4 语法：剥离 type:/dir: 过滤器，剩余词作为实际查询；
-        // 剩余词为空但存在过滤器时无法"浏览式"搜索（类别快筛请用 UI 圆钮）。
-        let flt = parse_query(raw);
-        let q = flt.joined_terms();
-        if q.trim().is_empty() {
-            return Err(EngineError::new(
-                r#"core: type:/dir: 过滤需与关键词一起使用，例如 "type:video 音乐""#,
-            ));
-        }
-
-        // 各源全量取回（名称索引内部本就全量排序后再截断，这里只是去掉截断），
-        // 既用于统计真实总数，也用于按配额切片返回。
-        // 全文源的验证预算：无过滤器时 limit 足够（配额分配后全文最多贡献
-        // limit 条）；带 type:/dir: 过滤时命中会在过滤后被削，预算加倍补偿。
-        // 名称/目录源的物化预算（审计 §6.1）：宽泛查询命中可达数万条，
-        // 全量物化的瞬时分配达数十 MB；预算 = max(limit*4, 5000)，
-        // 超限时 total 为下界近似（与全文源 verify_cap 语义对齐）。
-        let name_cap = std::cmp::max(limit as usize * 4, 5000);
-        let (mut name_all, _) = self.names.search_all(&q, name_cap);
-        let (mut dir_all, _) = self.dirs.search_all(&q, name_cap);
-        let mut cont_cap = limit as usize;
-        if !flt.types.is_empty() || !flt.dirs.is_empty() {
-            cont_cap *= 2;
-        }
-        let (mut cont_all, mut cont_total) = self.content.search_all(&q, cont_cap);
-        let (ext_name_all, ext_dir_all) = {
+        let (q, filter) = Self::prepare_search(raw, &[])?;
+        let req = PageRequest::original(limit as usize);
+        let names = self.names.search_page(None, &q, &filter, &req);
+        let dirs = self.dirs.search_page(None, &q, &filter, &req);
+        let (cont_all, cont_total) =
+            self.content
+                .search_filtered(&q, req.limit, &filter, Some(&self.names));
+        let (ext_names, ext_dirs) = {
             let _g = self.ext_lock.read().ok();
             (
-                self.ext_names.search_all(&q, name_cap).0,
-                self.ext_dirs.search_all(&q, name_cap).0,
+                self.ext_names.search_page(None, &q, &filter, &req),
+                self.ext_dirs.search_page(None, &q, &filter, &req),
             )
         };
-
-        // M4：应用 type:/dir: 过滤（无过滤器时各列表原样返回）
-        if !flt.types.is_empty() || !flt.dirs.is_empty() {
-            name_all = crate::query::filter_hits(name_all, &flt);
-            dir_all = crate::query::filter_hits(dir_all, &flt);
-            cont_all = crate::query::filter_hits(cont_all, &flt);
-            // 过滤后的真实总数不可知（被截断的候选未验证），以过滤后命中数为准
-            cont_total = cont_all.len();
-        }
-
-        // 全文命中补全元数据：大小/修改时间来自名称索引
-        self.enrich_content_hits(&mut cont_all);
-
-        // 真实命中总数（Go Search 统计段同位：基于过滤后列表）
-        let total_files = name_all.len() + ext_name_all.len();
-        let total_dirs = dir_all.len() + ext_dir_all.len();
-        let mut ext_all = ext_name_all;
-        ext_all.extend(ext_dir_all);
-        let total_matches = name_all.len() + dir_all.len() + cont_total + ext_all.len();
+        let total_files = names.total + ext_names.total;
+        let total_dirs = dirs.total + ext_dirs.total;
+        let total_matches = total_files + total_dirs + cont_total;
+        let mut ext_all = ext_names.hits;
+        ext_all.extend(ext_dirs.hits);
 
         // 两轮配额分配（旧逻辑"文件名占满后全文/外部被饿死"已废弃）：
         // 第一轮各源按份额上限取（文件名 50% / 全文 25% / 目录 15% / 外部 10%），
         // 保证每个页签都有可见结果；第二轮把剩余额度按
         // 文件名→全文→目录→外部 的优先级填满。
-        let hits = allocate_hits(name_all, cont_all, dir_all, ext_all, limit as usize);
+        let hits = allocate_hits(names.hits, cont_all, dirs.hits, ext_all, limit as usize);
 
         let resp = SearchResponse {
             query: q,
@@ -664,22 +603,6 @@ impl EngineImpl {
             serde_json::to_vec(&resp).map_err(|e| EngineError::new(format!("core: {e}")))?;
         self.put_search_cache(&key, &bytes);
         Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-
-    /// 用名称索引补全全文命中的文件大小与修改时间（Go enrichContentHits 直译）。
-    fn enrich_content_hits(&self, hits: &mut [crate::types::FileHit]) {
-        if hits.is_empty() {
-            return;
-        }
-        let paths: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();
-        let (sizes, mtimes, _) = self.names.lookup_batch(&paths);
-        for (i, h) in hits.iter_mut().enumerate() {
-            h.size = sizes[i];
-            h.mtime = mtimes[i];
-            if h.kind.is_empty() {
-                h.kind = "file".to_string();
-            }
-        }
     }
 
     // ---- 搜索结果缓存（TTL + 容量上限的轻量 LRU，Go 同款参数）----
@@ -735,15 +658,20 @@ impl EngineImpl {
     // ------------------------------------------------------------ 变更通道
 
     /// 宿主删除文件后同步移出索引。返回实际移除的条数 JSON。
-    pub fn remove_paths(&self, paths_json: &str) -> EngineResult<String> {
-        let paths: Vec<String> = serde_json::from_str(paths_json).map_err(|_| {
+    pub fn remove_paths(self: &Arc<Self>, paths_json: &str) -> EngineResult<String> {
+        let paths: HashSet<String> = serde_json::from_str(paths_json).map_err(|_| {
             EngineError::new(r#"core: pathsJSON 非法，应为 ["/path"] 形式的 JSON 数组"#)
         })?;
+        let _guard = self.ext_lock.write().unwrap();
         let mut removed = 0i64;
+        let mut docs = Vec::new();
         for p in &paths {
             let in_names = self.names.remove_path(p);
             let in_dirs = self.dirs.remove_path(p);
-            let in_content = self.content.remove(p);
+            let in_content = self.content.has(p);
+            if in_content {
+                docs.push(p.clone());
+            }
             let in_ext = self.ext_names.remove_path(p);
             let in_ext_dirs = self.ext_dirs.remove_path(p);
             if in_names || in_dirs || in_content || in_ext || in_ext_dirs {
@@ -751,7 +679,12 @@ impl EngineImpl {
             }
         }
         if removed > 0 {
+            self.content.remove_batch(&docs);
+            self.snapshot_dirty.store(true, Ordering::Release);
             self.invalidate_search_cache();
+            if !self.is_scanning() {
+                self.schedule_snapshot();
+            }
         }
         let out = serde_json::to_string(&crate::types::RemoveResult { removed })
             .map_err(|e| EngineError::new(format!("core: {e}")))?;
@@ -772,9 +705,25 @@ impl EngineImpl {
     /// 注入一批外部条目并整体重建主索引（SAF/DocumentsProvider 通道）。
     /// 与 start_scan 互斥；返回 Stats JSON。
     pub fn ingest(self: &Arc<Self>, entries_json: &str) -> EngineResult<String> {
-        let entries: Vec<IngestEntry> = serde_json::from_str(entries_json).map_err(|_| {
-            EngineError::new("core: entriesJSON 非法，应为 [{path,name,size,mtime,kind,content}]")
-        })?;
+        // 旧数组仍整体重建；混合模式只替换 SAF 来源，不清空刚扫描的物理文件。
+        #[derive(serde::Deserialize)]
+        struct SafFeed {
+            saf: Vec<IngestEntry>,
+        }
+        let merge = entries_json.trim_start().starts_with('{');
+        let entries: Vec<IngestEntry> = if merge {
+            serde_json::from_str::<SafFeed>(entries_json).map(|feed| feed.saf)
+        } else {
+            serde_json::from_str(entries_json)
+        }
+        .map_err(|_| EngineError::new("core: entriesJSON 非法"))?;
+        if merge
+            && entries
+                .iter()
+                .any(|item| !item.path.starts_with("content://"))
+        {
+            return Err(EngineError::new("core: 混合同步仅允许 SAF 条目"));
+        }
         if self
             .scanning
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -783,7 +732,7 @@ impl EngineImpl {
             return Err(EngineError::new("core: 扫描/注入已在进行中"));
         }
         // 与 start_scan 相同的落盘串行化：等待上一次快照写完再动手
-        self.save_gate.wait();
+        self.wait_for_writes();
         // Ingest 本身在调用线程同步执行（条目已由宿主备好，纯内存操作 +
         // 一次批量提交），无需额外线程；调用方（Kotlin）已在 IO 线程。
 
@@ -791,14 +740,17 @@ impl EngineImpl {
         self.first_build
             .store(self.names.count() == 0, Ordering::Relaxed);
         self.start_at.store(now_millis(), Ordering::Relaxed);
-        if let Ok(mut seen) = self.seen.lock() {
-            *seen = None;
-        }
         self.reset_counters();
 
-        self.names.reset();
-        self.dirs.reset();
-        self.content.reset();
+        if merge {
+            let old = self.names.remove_where(|p| p.starts_with("content://"));
+            self.dirs.remove_where(|p| p.starts_with("content://"));
+            self.content.remove_batch(&old);
+        } else {
+            self.names.reset();
+            self.dirs.reset();
+            self.content.reset();
+        }
         self.invalidate_search_cache();
 
         let mut docs: Vec<(String, String)> = Vec::with_capacity(entries.len());
@@ -835,26 +787,20 @@ impl EngineImpl {
         self.docs_indexed.store(indexed, Ordering::Relaxed);
         self.invalidate_search_cache();
 
-        self.scanning.store(false, Ordering::Release);
-        // 收尾与扫描同路径：异步落盘（失败不影响注入结果）；导出移入落盘线程
-        if !self.data_dir.is_empty() {
-            let engine = Arc::clone(self);
-            crate::persist::spawn_save_lazy(
-                Arc::clone(&self.save_gate),
-                self.data_dir.clone(),
-                move || {
-                    (
-                        engine.names.export_records(),
-                        engine.dirs.export_records(),
-                        engine.ext_names.export_records(),
-                        engine.ext_dirs.export_records(),
-                    )
-                },
-            );
+        let cancelled = self.is_cancelled();
+        if cancelled {
+            self.incomplete_scan.store(true, Ordering::Release);
+            self.snapshot_dirty.store(true, Ordering::Release);
+        } else {
+            if !merge {
+                self.incomplete_scan.store(false, Ordering::Release);
+            }
+            self.schedule_snapshot();
         }
         // OnFinished 异步化：Ingest 在调用方线程同步执行，若同步通知，
         // 监听器阻塞会反压死锁调用方（Go 同款 goroutine 语义）。
-        let stats = self.current_stats(false);
+        let stats = self.current_stats(cancelled);
+        self.scanning.store(false, Ordering::Release);
         let stats_json =
             serde_json::to_string(&stats).map_err(|e| EngineError::new(format!("core: {e}")))?;
         let engine = Arc::clone(self);
@@ -969,11 +915,11 @@ impl EngineImpl {
         let feed: crate::types::ExternalFeed = serde_json::from_str(feed_json).map_err(|_| {
             EngineError::new(r#"core: feedJSON 非法，应为 {"root":...,"dirs":[...],"files":[...]}"#)
         })?;
-        if self.is_scanning() {
-            return Err(EngineError::new("core: 扫描进行中，暂不能更新扩展索引"));
-        }
         {
-            let _g = self.ext_lock.write().ok();
+            let _g = self.ext_lock.write().unwrap();
+            if self.is_scanning() {
+                return Err(EngineError::new("core: 扫描进行中，暂不能更新扩展索引"));
+            }
             self.ext_names.reset();
             self.ext_dirs.reset();
             self.invalidate_search_cache();
@@ -987,22 +933,7 @@ impl EngineImpl {
                     self.ext_names_kind_add("file", p);
                 }
             }
-        }
-
-        if !self.data_dir.is_empty() {
-            let engine = Arc::clone(self);
-            crate::persist::spawn_save_lazy(
-                Arc::clone(&self.save_gate),
-                self.data_dir.clone(),
-                move || {
-                    (
-                        engine.names.export_records(),
-                        engine.dirs.export_records(),
-                        engine.ext_names.export_records(),
-                        engine.ext_dirs.export_records(),
-                    )
-                },
-            );
+            self.schedule_snapshot();
         }
         Ok(())
     }
@@ -1239,6 +1170,7 @@ mod tests {
         // 数组格式 = full：首建必须落盘
         e.start_scan(&format!(r#"["{}"]"#, root.display())).unwrap();
         assert!(!wait_idle(&e));
+        e.save_gate.wait(); // 扫描完成只保证异步任务已登记，并不保证文件已经 rename。
         let snap = data.join("index.snap");
         assert!(snap.exists(), "首建必须落盘");
         let before = std::fs::read(&snap).unwrap();
@@ -1250,6 +1182,7 @@ mod tests {
         ))
         .unwrap();
         assert!(!wait_idle(&e));
+        e.save_gate.wait();
         let after = std::fs::read(&snap).unwrap();
         assert_eq!(before, after, "零变化增量轮不应重写快照");
 
@@ -1261,8 +1194,59 @@ mod tests {
         ))
         .unwrap();
         assert!(!wait_idle(&e));
+        e.save_gate.wait();
         let changed = std::fs::read(&snap).unwrap();
         assert_ne!(before, changed, "有变更的增量轮必须落盘");
+
+        // 模拟已发现新增文件但中途取消，此时磁盘仍是上一份有效快照。
+        let new = root.join("cancelled.txt");
+        std::fs::write(&new, b"new").unwrap();
+        let meta = std::fs::metadata(&new).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        e.names.add(new.to_str().unwrap(), 3, mtime);
+        e.finish_scan(true, true, false);
+        assert_eq!(std::fs::read(&snap).unwrap(), changed);
+        e.start_scan(&serde_json::json!({"roots":[root], "mode":"incremental"}).to_string())
+            .unwrap();
+        assert!(!wait_idle(&e));
+        e.close();
+        let restored = EngineImpl::new(1, data.to_str().unwrap()).unwrap();
+        assert_eq!(restored.names.search_all("cancelled", 1).1, 1);
+        restored.close();
+    }
+
+    #[test]
+    fn directory_only_changes_persist_and_empty_documents_lose_stale_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tree");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let doc = root.join("报告.DOCX");
+        write_docx(&doc, "星辰大海");
+        let e = EngineImpl::new(2, data.to_str().unwrap()).unwrap();
+        let scan = || {
+            e.start_scan(&serde_json::json!({"roots":[root], "mode":"incremental"}).to_string())
+                .unwrap();
+            assert!(!wait_idle(&e));
+            e.save_gate.wait();
+        };
+        scan();
+        assert_eq!(e.content.search_all("星辰", 1).1, 1);
+        std::fs::write(&doc, b"").unwrap();
+        scan();
+        assert_eq!(e.content.search_all("星辰", 1).1, 0);
+        std::fs::create_dir(root.join("空目录")).unwrap();
+        scan();
+        assert_eq!(e.added.load(Ordering::Relaxed), 0);
+        e.close();
+        let restored = EngineImpl::new(1, data.to_str().unwrap()).unwrap();
+        assert_eq!(restored.dirs.search_all("空目录", 1).1, 1);
+        restored.close();
     }
 
     #[test]
@@ -1350,6 +1334,112 @@ mod tests {
     }
 
     #[test]
+    fn saf_merge_survives_physical_rescan_and_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tree");
+        let data = tmp.path().join("index");
+        std::fs::create_dir_all(root.join("物理目录")).unwrap();
+        write_docx(&root.join("物理目录/物理文档.docx"), "星辰大海");
+        let e = EngineImpl::new(2, data.to_str().unwrap()).unwrap();
+        e.start_scan(&serde_json::json!([root]).to_string())
+            .unwrap();
+        assert!(!wait_idle(&e));
+        e.ingest(r#"{"saf":[
+            {"path":"content://tree/a","name":"虚拟目录","kind":"folder","size":0,"mtime":0},
+            {"path":"content://tree/b","name":"虚拟文档.docx","kind":"file","size":20,"mtime":1,"content":"山川河流"}
+        ]}"#).unwrap();
+        e.start_scan(&serde_json::json!({"roots":[root],"keep_saf":true}).to_string())
+            .unwrap();
+        assert!(!wait_idle(&e));
+        e.close();
+        let e = EngineImpl::new(1, data.to_str().unwrap()).unwrap();
+        assert_eq!(e.names.search_all("文档", 10).1, 2);
+        assert_eq!(e.dirs.search_all("目录", 10).1, 2);
+        assert_eq!(e.content.search_all("山川", 10).1, 1);
+        assert_eq!(e.content.search_all("星辰", 10).1, 1);
+        assert!(
+            e.ingest(
+                r#"{"saf":[{"path":"/other","name":"other","kind":"file","size":1,"mtime":1}]}"#
+            )
+            .is_err()
+        );
+        e.ingest(r#"{"saf":[]}"#).unwrap();
+        assert_eq!(e.names.search_all("文档", 10).1, 1);
+        assert_eq!(e.dirs.search_all("目录", 10).1, 1);
+        assert_eq!(e.content.search_all("山川", 10).1, 0);
+        assert_eq!(e.content.search_all("星辰", 10).1, 1);
+        e.close();
+    }
+
+    #[test]
+    fn deletion_persists_without_scan_and_cancelled_rebuild_cannot_overwrite_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let e = EngineImpl::new(1, dir).unwrap();
+        e.ingest(
+            r#"[
+            {"path":"/file1","name":"file1","kind":"file","size":1,"mtime":1,"content":"旧文档"},
+            {"path":"/file2","name":"file2","kind":"file","size":1,"mtime":1},
+            {"path":"/file3","name":"file3","kind":"file","size":1,"mtime":1}
+        ]"#,
+        )
+        .unwrap();
+        e.replace_external_entries(r#"{"root":"/data","files":["/data/photo.jpg"]}"#)
+            .unwrap();
+        e.save_gate.wait();
+        assert_eq!(
+            e.remove_paths(r#"["/file1","/file1","/data/photo.jpg"]"#)
+                .unwrap(),
+            r#"{"removed":2}"#
+        );
+        e.close();
+        let e = EngineImpl::new(1, dir).unwrap();
+        assert_eq!(e.names.count(), 2);
+        assert_eq!(e.external_count(), 0);
+        assert_eq!(e.content.search_all("文档", 1).1, 0);
+        e.names.reset();
+        e.names.add("/partial", 0, 0);
+        e.finish_scan(false, true, false);
+        e.replace_external_entries(r#"{"root":"/data","files":["/data/other.jpg"]}"#)
+            .unwrap();
+        e.close();
+        let e = EngineImpl::new(1, dir).unwrap();
+        assert_eq!(e.names.search_all("file", 10).1, 2);
+        assert_eq!(e.names.search_all("partial", 1).1, 0);
+        e.close();
+    }
+
+    #[test]
+    fn upgrade_cleans_stale_text_even_if_invalid_size_is_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tree");
+        let data = tmp.path().join("index");
+        std::fs::create_dir_all(&root).unwrap();
+        let empty = root.join("empty.docx");
+        let huge = root.join("huge.docx");
+        std::fs::File::create(&empty).unwrap();
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(MAX_PARSE_SIZE as u64 + 1)
+            .unwrap();
+        let e = EngineImpl::new(1, data.to_str().unwrap()).unwrap();
+        let options = serde_json::json!({"roots":[root]}).to_string();
+        e.start_scan(&options).unwrap();
+        assert!(!wait_idle(&e));
+        for path in [empty, huge] {
+            e.content.add(path.to_str().unwrap(), "旧正文").unwrap();
+        }
+        e.close();
+        let e = EngineImpl::new(1, data.to_str().unwrap()).unwrap();
+        assert_eq!(e.content.search_all("正文", 10).1, 2);
+        e.start_scan(&options).unwrap();
+        assert!(!wait_idle(&e));
+        assert_eq!(e.updated.load(Ordering::Relaxed), 0);
+        assert_eq!(e.content.search_all("正文", 10).1, 0);
+        e.close();
+    }
+
+    #[test]
     fn remove_paths_updates_all_indexes() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1417,6 +1507,88 @@ mod tests {
         // 仅过滤器无关键词：报错（Go 同文案）
         let err = e.search("type:video", 100).unwrap_err();
         assert!(err.message().contains("type:/dir:"));
+    }
+
+    #[test]
+    fn paging_merges_sources_before_slicing_and_filters_before_counting() {
+        let e = EngineImpl::new(1, "").unwrap();
+        for n in 0..5201 {
+            e.names.add(&format!("/Keep/img{n}.JPG"), n, 0);
+        }
+        e.ext_names.add("/Keep/img7.JPG", 0, 0); // 主源优先
+        e.ext_names.add("/Keep/img6000.jpg", 6000, 0);
+        e.ext_names.add("/Keep/img6001.png", 6001, 0);
+        e.ext_names.add("/Keep/img6002.mp3", 6002, 0);
+        e.ext_names.add("/other/img6003.jpg", 6003, 0);
+        e.dirs.add("/Keep/img10", 0, 0);
+        e.ext_dirs.add("/Keep/img2", 0, 0);
+        let mut req = serde_json::json!({"query":"type:image dir:keep img", "tab":"name",
+            "extensions":["jpg"], "sort":"SIZE", "descending":true, "offset":0, "limit":200});
+        let run = |r: &serde_json::Value| -> serde_json::Value {
+            serde_json::from_str(&e.search_page(&r.to_string()).unwrap()).unwrap()
+        };
+        let first = run(&req);
+        assert_eq!(first["total"], 5202);
+        assert_eq!(first["total_exact"], true);
+        assert_eq!(first["has_more"], true);
+        assert!(first["elapsed_ms"].is_u64());
+        assert_eq!(first["hits"][0]["size"], 6000);
+        assert_eq!(first["hits"][199]["size"], 5002);
+        req["offset"] = 200.into();
+        assert_eq!(run(&req)["hits"][0]["size"], 5001);
+        req["offset"] = 5200.into();
+        let last = run(&req);
+        assert_eq!(last["hits"].as_array().unwrap().len(), 2);
+        assert_eq!(last["has_more"], false);
+        req["offset"] = usize::MAX.into();
+        assert_eq!(run(&req)["hits"], serde_json::json!([]));
+        req["offset"] = 0.into();
+        req["tab"] = "dir".into();
+        assert_eq!(run(&req)["total"], 0);
+        req["query"] = "dir:keep img".into();
+        req["extensions"] = serde_json::json!([]);
+        req["sort"] = "NATURAL_NAME".into();
+        req["descending"] = false.into();
+        let dirs = run(&req);
+        assert_eq!(dirs["total"], 2);
+        assert_eq!(dirs["hits"][0]["name"], "img2");
+        let legacy: SearchResponse =
+            serde_json::from_str(&e.search("type:music dir:keep img", 1).unwrap()).unwrap();
+        assert_eq!((legacy.total_files, legacy.total_dirs), (1, 0));
+        assert_eq!(legacy.hits[0].name, "img6002.mp3");
+    }
+
+    #[test]
+    fn page_request_validates_inputs_and_uses_saf_display_names() {
+        let e = EngineImpl::new(1, "").unwrap();
+        e.ingest(
+            r#"[{"path":"content://docs/42","name":"合同.PDF","content":"合同正文","size":77,"mtime":0,"kind":"file"}]"#,
+        )
+        .unwrap();
+        let mut req = serde_json::json!({"query":"type:doc 合同", "tab":"name", "offset":0,
+            "limit":1, "sort":"NAME_LENGTH", "descending":false, "extensions":["pdf"]});
+        for tab in ["name", "content"] {
+            req["tab"] = tab.into();
+            let result: serde_json::Value =
+                serde_json::from_str(&e.search_page(&req.to_string()).unwrap()).unwrap();
+            assert_eq!(result["total"], 1);
+            assert_eq!(result["hits"][0]["name"], "合同.PDF");
+            assert_eq!(result["hits"][0]["size"], 77);
+            assert_eq!(result["hits"][0]["matched"], tab);
+        }
+        for (field, bad) in [
+            ("offset", (-1).into()),
+            ("limit", 0.into()),
+            ("limit", 1001.into()),
+            ("query", "type:image".into()),
+            ("query", "   ".into()),
+            ("sort", "oops".into()),
+            ("tab", "all".into()),
+        ] {
+            let mut invalid = req.clone();
+            invalid[field] = bad;
+            assert!(e.search_page(&invalid.to_string()).is_err());
+        }
     }
 
     #[test]

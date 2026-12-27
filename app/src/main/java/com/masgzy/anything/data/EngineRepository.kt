@@ -16,6 +16,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -35,23 +37,6 @@ data class UiHit(
 ) {
     val isFolder: Boolean get() = kind == "folder"
 }
-
-/** 一次搜索的解析结果（引擎 JSON → UI 状态的中间载体）。 */
-private data class SearchResult(
-    val hits: List<UiHit>,
-    val elapsed: Long,
-    val totalMatches: Long,
-    val totalFiles: Long,
-    val totalDirs: Long,
-    val totalContent: Long,
-)
-
-/**
- * 单次搜索返回的条目上限（引擎侧允许的最大值也是 1000）。
- * 返回条数只影响列表可见范围；真实命中数由引擎 total_* 字段上报，
- * 页签计数与列表截断提示都以真实总数为准。
- */
-private const val SEARCH_LIMIT = 1000L
 
 /** 索引状态横条状态。 */
 enum class ScanPhase { IDLE, FIRST_BUILD, UPDATING }
@@ -75,15 +60,6 @@ data class EngineUiState(
     val scanned: Long = 0,
     /** 本轮已解析入库的文档篇数（全文索引阶段，与扫描计数分开上报）。 */
     val docsIndexed: Long = 0,
-    val query: String = "",
-    /** 引擎返回的全部命中（文件名/目录/全文三类混合），UI 按 Tab 拆分展示。 */
-    val hits: List<UiHit> = listOf(),
-    val elapsedMs: Long = 0,
-    /** 各类命中的真实总数（不受返回条数上限影响），供页签展示真实计数。 */
-    val totalMatches: Long = 0,
-    val totalFiles: Long = 0,
-    val totalDirs: Long = 0,
-    val totalContent: Long = 0,
     /** 最近一次扫描摘要（用于"索引更新完成"提示）。 */
     val lastSummary: ScanSummary? = null,
     val statusText: String = "就绪",
@@ -131,7 +107,7 @@ data class ScanSummary(
  *
  * 引擎 API（JNI 句柄式，见 rust/RustEngine.kt 契约）：
  *   newEngine(workers, dir) → handle / setListener(h, l) / startScan(h, json) /
- *   search(h, q, limit) / removePaths(h, json) / cancelScan(h) / isScanning(h) / stats(h)
+ *   searchPage(h, json) / removePaths(h, json) / cancelScan(h) / isScanning(h) / stats(h)
  */
 class EngineRepository(context: Context) {
 
@@ -146,7 +122,7 @@ class EngineRepository(context: Context) {
         private val engineLock = Any()
 
         /** FFI ABI 版本期望值（与 Rust 侧 ABI_VERSION 对齐）。 */
-        private const val EXPECTED_ABI = 1
+        private const val EXPECTED_ABI = 2
 
         private const val TAG = "AnythingEngine"
 
@@ -215,9 +191,9 @@ class EngineRepository(context: Context) {
                 )
             }
 
-            override fun onFinished(statsJSON: String?) {
-                AppLogger.i(TAG, "onFinished stats=$statsJSON")
-                val o = runCatching { JSONObject(statsJSON ?: "{}") }.getOrNull()
+            override fun onFinished(statsJson: String?) {
+                AppLogger.i(TAG, "onFinished stats=$statsJson")
+                val o = runCatching { JSONObject(statsJson ?: "{}") }.getOrNull()
                 val summary = ScanSummary(
                     files = o?.optLong("files") ?: 0,
                     added = o?.optLong("added") ?: 0,
@@ -286,12 +262,12 @@ class EngineRepository(context: Context) {
      * @param incremental true=增量（只处理变动，进入应用自动触发）；
      *                    false=全量重建（设置页"重建索引"）。
      */
-    fun startScan(roots: Array<String>, incremental: Boolean) {
+    fun startScan(roots: Array<String>, incremental: Boolean, keepSaf: Boolean = false): Boolean {
         val eng = engine
-        if (eng == 0L) return
+        if (eng == 0L) return false
         if (_state.value.phase != ScanPhase.IDLE) {
             AppLogger.w(TAG, "startScan ignored: phase=${_state.value.phase}")
-            return
+            return false
         }
         AppLogger.i(
             TAG,
@@ -300,6 +276,7 @@ class EngineRepository(context: Context) {
         val opt = JSONObject().apply {
             put("roots", JSONArray(roots.toList()))
             put("mode", if (incremental) "incremental" else "full")
+            put("keep_saf", keepSaf)
         }
         val first = incremental && isIndexEmpty()
         _state.value = _state.value.copy(
@@ -320,6 +297,7 @@ class EngineRepository(context: Context) {
             scanStartedAt = System.currentTimeMillis()
             startScanWatchdog(first)
         }
+        return started
     }
 
     /**
@@ -437,7 +415,7 @@ class EngineRepository(context: Context) {
 
     /** 直写状态栏文案（特权通道枚举等引擎外流程的进度提示）。 */
     fun setStatusText(text: String) {
-        _state.value = _state.value.copy(statusText = text)
+        _state.update { it.copy(statusText = text) }
     }
 
     // ---- 扩展索引（Shizuku/Stellar 特权通道收录的 Android/data 等） ----
@@ -482,67 +460,50 @@ class EngineRepository(context: Context) {
         }.getOrNull()
     }
 
-    /** 搜索三类命中（文件名/目录名/全文），合并返回。 */
-    suspend fun search(query: String) {
+    // JNI 本身不可取消。分别限制并发，避免连续输入积压大量正文查询、拖住名称和目录页。
+    private val contentSearch = Dispatchers.Default.limitedParallelism(1)
+    private val nameSearch = Dispatchers.Default.limitedParallelism(1)
+
+    /** 只返回本次请求的数据，不与任意线程回调的扫描进度共写同一份 UI 状态。 */
+    internal suspend fun searchPage(criteria: SearchCriteria, offset: Long): SearchPage? {
+        if (!state.first { it.ready || it.initError != null }.ready) return null
         val eng = engine
-        if (query.isBlank() || eng == 0L) {
-            _state.value = _state.value.copy(query = query, hits = emptyList())
-            return
-        }
-        // 引擎调用 + 千条级 JSON 解析都在 Default 线程执行，不占主线程
-        val parsed = withContext(Dispatchers.Default) {
-            runCatching { RustEngine.search(eng, query, SEARCH_LIMIT) }.map { json ->
-                val hits = mutableListOf<UiHit>()
-                var elapsed = 0L
-                var totalMatches = 0L
-                var totalFiles = 0L
-                var totalDirs = 0L
-                var totalContent = 0L
-                runCatching {
-                    val obj = JSONObject(json)
-                    elapsed = obj.optLong("elapsed_ms")
-                    totalMatches = obj.optLong("total_matches")
-                    totalFiles = obj.optLong("total_files")
-                    totalDirs = obj.optLong("total_dirs")
-                    totalContent = obj.optLong("total_content")
-                    val arr = obj.optJSONArray("hits") ?: JSONArray()
-                    for (i in 0 until arr.length()) {
-                        val h = arr.getJSONObject(i)
-                        hits.add(
-                            UiHit(
-                                path = h.optString("path"),
-                                name = h.optString("name"),
-                                size = h.optLong("size"),
-                                mtime = h.optLong("mtime"),
-                                matched = h.optString("matched", "name"),
-                                kind = h.optString("kind", "file"),
-                                snippet = h.optString("snippet"),
-                            )
-                        )
-                    }
+        val dispatcher = if (criteria.tab == SearchTab.CONTENT) contentSearch else nameSearch
+        return withContext(dispatcher) {
+            runCatching {
+                val request = JSONObject().apply {
+                    put("query", criteria.query)
+                    put("tab", criteria.tab.wireName)
+                    put("sort", criteria.sort.key.name)
+                    put("descending", criteria.sort.direction == SortDirection.DESCENDING)
+                    put("extensions", JSONArray(criteria.extensions))
+                    put("offset", offset)
+                    put("limit", SEARCH_PAGE_SIZE)
                 }
-                SearchResult(hits, elapsed, totalMatches, totalFiles, totalDirs, totalContent)
-            }
-        }
-        parsed.onSuccess { r ->
-            AppLogger.d(
-                TAG,
-                "search q=\"$query\" hits=${r.hits.size}/${r.totalMatches} elapsed=${r.elapsed}ms"
-            )
-            _state.value = _state.value.copy(
-                query = query, hits = r.hits, elapsedMs = r.elapsed,
-                totalMatches = r.totalMatches, totalFiles = r.totalFiles,
-                totalDirs = r.totalDirs, totalContent = r.totalContent,
-                statusText = when {
-                    r.hits.isEmpty() -> "无结果"
-                    // 命中数超过返回上限时如实说明截断情况
-                    r.totalMatches > r.hits.size ->
-                        "命中 ${r.totalMatches} 项（显示前 ${r.hits.size}）· ${r.elapsed} ms"
-                    else -> "命中 ${r.totalMatches} 项 · ${r.elapsed} ms"
-                },
-            )
-        }.onFailure {
-            _state.value = _state.value.copy(query = query, hits = emptyList())
+                val json = RustEngine.searchPage(eng, request.toString())
+                if (!isActive) return@withContext null
+                val obj = JSONObject(json)
+                val hits = obj.getJSONArray("hits")
+                SearchPage(
+                    hits = List(hits.length()) { i ->
+                        val hit = hits.getJSONObject(i)
+                        UiHit(
+                            path = hit.getString("path"),
+                            name = hit.getString("name"),
+                            size = hit.optLong("size"),
+                            mtime = hit.optLong("mtime"),
+                            matched = hit.optString("matched", "name"),
+                            kind = hit.optString("kind", "file"),
+                            snippet = hit.optString("snippet"),
+                        )
+                    },
+                    total = obj.getLong("total"),
+                    totalExact = obj.getBoolean("total_exact"),
+                    hasMore = obj.getBoolean("has_more"),
+                    elapsedMs = obj.getLong("elapsed_ms"),
+                )
+            }.onFailure { AppLogger.e(TAG, "searchPage failed: ${criteria.tab} offset=$offset", it) }
+                .getOrNull()
         }
     }
 
@@ -556,10 +517,7 @@ class EngineRepository(context: Context) {
         return runCatching { JSONObject(resp).optInt("removed", 0) }.getOrDefault(0)
     }
 
-    /**
-     * SAF 注入通道：把宿主遍历得到的条目 JSON 喂给引擎整体重建主索引。
-     * 引擎忙（常规扫描进行中）返回 false，由调用方提示稍后再试。
-     */
+    /** SAF 数组整体重建；混合模式下用 saf 对象只替换虚拟来源。 */
     fun ingest(entriesJSON: String): Boolean {
         val eng = engine
         if (eng == 0L) return false

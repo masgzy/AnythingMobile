@@ -26,6 +26,7 @@ use crate::error::{EngineError, EngineResult};
 pub struct ScanOptions {
     pub roots: Vec<String>,
     pub mode: String,
+    pub keep_saf: bool,
 }
 
 /// 兼容旧版数组格式的中间反序列化载体。
@@ -35,6 +36,8 @@ struct ScanOptionsLoose {
     roots: Vec<String>,
     #[serde(default)]
     mode: String,
+    #[serde(default)]
+    keep_saf: bool,
 }
 
 impl ScanOptions {
@@ -48,6 +51,7 @@ impl ScanOptions {
             return Ok(ScanOptions {
                 roots,
                 mode: "full".to_string(),
+                keep_saf: false,
             });
         }
         let loose: ScanOptionsLoose = serde_json::from_str(trimmed).map_err(|_| {
@@ -62,6 +66,7 @@ impl ScanOptions {
         Ok(ScanOptions {
             roots: loose.roots,
             mode,
+            keep_saf: loose.keep_saf,
         })
     }
 }
@@ -124,8 +129,8 @@ pub struct FileHit {
 
 /// `Engine.search` 的返回结构（Go `core.SearchResponse` 同款字段）。
 ///
-/// Total 为本次返回的条目数；TotalMatches 及三个分类总数为索引内的
-/// 真实命中数（不受返回上限影响），供 UI 展示"命中 N 项"的真实计数。
+/// total 为本次返回的条目数；长词正文的 total_content 与 total_matches
+/// 可能是已验证命中的下界。新宿主使用 searchPage 的 total_exact 区分。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct SearchResponse {

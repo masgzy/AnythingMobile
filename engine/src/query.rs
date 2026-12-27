@@ -77,8 +77,11 @@ pub fn parse_query(raw: &str) -> QueryFilter {
         if i >= rs.len() {
             break;
         }
-        let rest: String = rs[i..].iter().collect();
-        let lower = crate::textutil::lower_simple(&rest);
+        let lower: String = rs[i..]
+            .iter()
+            .take(5)
+            .map(char::to_ascii_lowercase)
+            .collect();
 
         if lower.starts_with("type:") {
             i += "type:".len();
@@ -140,43 +143,66 @@ fn read_filter_value(s: &[char]) -> (String, usize) {
     (s[..j].iter().collect(), j)
 }
 
-/// 对一组命中应用 type/dir 过滤（Go `filterHits` 同款）。
+/// 查询级过滤器。语法和 UI 快筛取交集，在排序、计数和截断之前执行。
+#[derive(Default)]
+pub struct HitFilter {
+    types: Vec<String>,
+    dirs: Vec<String>,
+    extensions: std::collections::HashSet<String>,
+}
+
+impl HitFilter {
+    pub fn new(f: &QueryFilter, extensions: &[String]) -> Self {
+        Self {
+            types: f.types.clone(),
+            dirs: f
+                .dirs
+                .iter()
+                .map(|d| crate::textutil::lower_simple(d))
+                .collect(),
+            extensions: extensions
+                .iter()
+                .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                .collect(),
+        }
+    }
+
+    pub fn matches(&self, path: &str, name: &str, folder: bool) -> bool {
+        if !self.types.is_empty() || !self.extensions.is_empty() {
+            if folder {
+                return false;
+            }
+            // SAF 路径可能是纯数字 URI；后缀必须取自显示名。
+            let ext = crate::textutil::ext_of(name);
+            if !self.extensions.is_empty() && !self.extensions.contains(ext.trim_start_matches('.'))
+            {
+                return false;
+            }
+            if !self.types.is_empty() {
+                let t = ext_type(&ext).unwrap_or("file");
+                if !self.types.iter().any(|want| want == "file" || want == t) {
+                    return false;
+                }
+            }
+        }
+        if self.dirs.is_empty() {
+            return true;
+        }
+        let parent = match path.rfind('/') {
+            Some(0) => "/",
+            Some(i) => &path[..i],
+            None => ".",
+        };
+        let parent = crate::textutil::lower_simple(parent);
+        self.dirs.iter().all(|d| parent.contains(d))
+    }
+}
+
 pub fn filter_hits(hits: Vec<FileHit>, f: &QueryFilter) -> Vec<FileHit> {
-    if f.types.is_empty() && f.dirs.is_empty() {
-        return hits;
-    }
+    let filter = HitFilter::new(f, &[]);
     hits.into_iter()
-        .filter(|h| match_types(h, &f.types) && match_dirs(&h.path, &f.dirs))
+        .filter(|h| filter.matches(&h.path, &h.name, h.kind == "folder"))
         .collect()
-}
-
-/// 类型过滤：目录条目不匹配任何 type（Go `matchTypes` 同款）。
-fn match_types(h: &FileHit, types: &[String]) -> bool {
-    if types.is_empty() {
-        return true;
-    }
-    if h.kind == "folder" {
-        return false;
-    }
-    let ext = crate::textutil::ext_of(&h.path);
-    let t = ext_type(&ext).unwrap_or("file"); // 未知扩展名归入通用文件
-    types.iter().any(|want| want == "file" || want == t)
-}
-
-/// 目录过滤：路径的父目录需包含全部 dir 串（AND，大小写不敏感）。
-/// 目录条目以自身路径的父目录参与匹配（Go `matchDirs` 同款）。
-fn match_dirs(path: &str, dirs: &[String]) -> bool {
-    if dirs.is_empty() {
-        return true;
-    }
-    let parent = match path.rfind('/') {
-        Some(0) => "/",
-        Some(i) => &path[..i],
-        None => ".", // 无分隔符：filepath.Dir 返回 "."
-    };
-    let parent_lower = crate::textutil::lower_simple(parent);
-    dirs.iter()
-        .all(|d| parent_lower.contains(&crate::textutil::lower_simple(d)))
 }
 
 /// 空白判定（Go `isSpaceRune` 同款字符集）。

@@ -99,8 +99,8 @@ fn ingest_entry_matches_go_shape() {
 
 #[test]
 fn abi_version_stable() {
-    // 阶段①契约 v1；任何破坏性变更必须 bump 并同步 Kotlin
-    assert_eq!(ABI_VERSION, 1);
+    // v2：增加 searchPage，必须与 Kotlin 同步。
+    assert_eq!(ABI_VERSION, 2);
     assert!(engine_version().starts_with("0.1.0-alpha."));
-    assert!(engine_version().contains("abi=1"));
+    assert!(engine_version().contains("abi=2"));
 }

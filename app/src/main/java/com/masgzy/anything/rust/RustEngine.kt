@@ -28,7 +28,7 @@ object RustEngine {
     /** FFI ABI 版本：与 Rust 侧 ABI_VERSION 对齐，不兼容变更时 +1。 */
     external fun abiVersion(): Int
 
-    /** 引擎版本串（如 "0.1.0-alpha.1 (rust, abi=1)"），设置页展示用。 */
+    /** 引擎版本串，设置页展示用。 */
     external fun engineVersion(): String
 
     /** 创建引擎。失败抛 RuntimeException 并返回 0。 */
@@ -43,7 +43,7 @@ object RustEngine {
     /** 注册/清除（传 null）宿主解析器（旧版 Office 兜底通道）。 */
     external fun setExternalParser(handle: Long, parser: ExternalParser?)
 
-    /** 异步扫描。optionsJson = {"roots":[...],"mode":"full|incremental"}（兼容旧数组格式）。失败抛异常。 */
+    /** 异步扫描。增量模式可用 keep_saf 保留物理遍历看不到的 content URI。 */
     external fun startScan(handle: Long, optionsJson: String)
 
     /** 请求取消当前扫描（异步生效）。 */
@@ -58,13 +58,16 @@ object RustEngine {
     /** 搜索，返回 SearchResponse JSON；空查询等错误抛异常。 */
     external fun search(handle: Long, query: String, limit: Long): String
 
+    /** ABI 2：按页签、筛选和排序请求一页，返回命中及该页签的计数、翻页信息。 */
+    external fun searchPage(handle: Long, requestJson: String): String
+
     /** 删除文件后同步移出索引，返回 {"removed":n}。 */
     external fun removePaths(handle: Long, pathsJson: String): String
 
     /** 宿主喂入自行解析的文档正文（POI 兜底通道）。 */
     external fun addDocumentText(handle: Long, path: String, text: String)
 
-    /** 注入外部条目并整体重建索引，返回 Stats JSON。 */
+    /** 数组整体重建索引，{"saf":[...]} 仅替换 SAF 来源；返回 Stats JSON。 */
     external fun ingest(handle: Long, entriesJson: String): String
 
     /** 内存文档字节抽取正文（SAF/DocumentsProvider 通道）。 */

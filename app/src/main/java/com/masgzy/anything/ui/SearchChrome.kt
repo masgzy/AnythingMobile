@@ -200,7 +200,7 @@ internal fun SelectionTopBar(count: Int, onClose: () -> Unit, onSelectAll: () ->
     val title = "已选择 $count 项"
     val close: @Composable () -> Unit = { SearchIconAction(R.drawable.ic_close, "取消选择", onClose) }
     val actions: @Composable () -> Unit = {
-        SearchIconAction(R.drawable.ic_done_all, "全选", onSelectAll)
+        SearchIconAction(R.drawable.ic_done_all, "全选本页", onSelectAll)
         SearchIconAction(R.drawable.ic_delete, "删除", onDelete)
     }
     if (LocalUiMode.current == DesignStyle.MOCHI) {
@@ -225,8 +225,7 @@ internal fun SelectionTopBar(count: Int, onClose: () -> Unit, onSelectAll: () ->
 }
 
 @Composable
-internal fun SearchDeleteDialog(count: Int, onDismiss: () -> Unit, onDelete: () -> Unit) {
-    val message = "确认要删除这 $count 项文件吗？"
+internal fun SearchDeleteDialog(message: String, onDismiss: () -> Unit, onDelete: () -> Unit) {
     if (LocalUiMode.current == DesignStyle.MOCHI) {
         MochiConfirmationDialog(
             visible = true,

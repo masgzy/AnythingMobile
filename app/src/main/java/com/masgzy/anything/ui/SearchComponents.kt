@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.masgzy.anything.R
 import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.FileType
+import com.masgzy.anything.data.SEARCH_PAGE_SIZE
 import com.masgzy.anything.data.SearchSort
 import com.masgzy.anything.data.UiHit
 import com.masgzy.anything.ui.theme.LocalUiMode
@@ -155,9 +156,10 @@ internal fun EmptyHint(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-internal fun ResultHeader(text: String, count: Long) {
+internal fun ResultHeader(text: String, count: Long, exact: Boolean) {
+    val label = if (exact) "$count 项" else "至少 $count 项"
     if (LocalUiMode.current == DesignStyle.MIUIX) {
-        SmallTitle(text = "$text · $count 项")
+        SmallTitle(text = "$text · $label")
     } else {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -167,15 +169,35 @@ internal fun ResultHeader(text: String, count: Long) {
             if (LocalUiMode.current == DesignStyle.MOCHI) {
                 val p = uiPalette()
                 AppText(text, Modifier.weight(1f), style = searchTitleStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                MochiBadge("$count 项", color = p.primaryContainer, contentColor = p.onPrimaryContainer)
+                MochiBadge(label, color = p.primaryContainer, contentColor = p.onPrimaryContainer)
             } else {
                 Text(text, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Badge(
                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                ) { Text("$count 项") }
+                ) { Text(label) }
             }
         }
+    }
+}
+
+/** 首尾均可翻页；下一页只看引擎的 has_more，不拿下界推算。 */
+@Composable
+internal fun SearchPageControls(offset: Long, hasMore: Boolean, onPageChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AppTextButton(onClick = { onPageChange(false) }, enabled = offset > 0) { AppText("上一页") }
+        AppText(
+            "第 ${offset / SEARCH_PAGE_SIZE + 1} 页",
+            modifier = Modifier.weight(1f),
+            style = searchCaptionStyle(),
+            color = uiPalette().onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        AppTextButton(onClick = { onPageChange(true) }, enabled = hasMore) { AppText("下一页") }
     }
 }
 

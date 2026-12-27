@@ -1,6 +1,6 @@
 //! 名称索引 —— 移植 Go `core/nameindex.go`（2-gram 倒排，文件/目录通用）。
 //!
-//! - 查询词 >= 2 字符：先取各 bigram 倒排表求交集，再对候选做子串验证；
+//! - 查询词 >= 2 字符：只借用最小 bigram 倒排表，直接验证完整子串；
 //! - 单字符查询：退化为全量线性扫描（名称基数通常在十万级，可接受）；
 //! - `by_path` 提供路径到文档的 O(1) 映射，支撑增量扫描的批量查重 /
 //!   RemovePath / RemoveExcept；
@@ -10,8 +10,10 @@
 //! 并发模型：单 `RwLock` 包裹全部内部状态；写路径提供批量接口
 //! （AddBatch 摊薄锁竞争，Go 同款）。
 
+use crate::query::HitFilter;
+use crate::search_page::{PageRequest, PageResult, SortItem, SortKey, select_page};
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use crate::types::FileHit;
 
@@ -19,6 +21,9 @@ use crate::types::FileHit;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NameRecord {
     pub path: String,
+    /// 仅保存无法从路径还原的显示名；普通路径和旧 v4 快照均可缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<Box<str>>,
     #[serde(default)]
     pub size: i64,
     #[serde(default)]
@@ -26,9 +31,11 @@ pub struct NameRecord {
 }
 
 struct DocInfo {
-    path: String,
-    name: String,
-    lower: String,
+    path: Arc<str>,
+    name: Box<str>,
+    lower: Box<str>,
+    ascii: bool,
+    seen: u32,
     size: i64,
     mtime: i64,
 }
@@ -36,10 +43,120 @@ struct DocInfo {
 #[derive(Default)]
 struct Inner {
     kind: &'static str, // "file" | "folder"，写入搜索结果的 Kind 字段
-    docs: HashMap<u32, DocInfo>,
-    by_path: HashMap<String, u32>,
-    grams: HashMap<String, HashSet<u32>>,
-    next: u32,
+    // 顺序存放使单字/高频查询不必散列查找；删除后回收槽位。
+    docs: Vec<Option<DocInfo>>,
+    by_path: HashMap<Arc<str>, u32>,
+    grams: HashMap<(char, char), Posting>,
+    free: Vec<u32>,
+    scan: u32,
+}
+
+/// 低频字符对使用稀疏集合；常见后缀等高频对每个文档只需一位。
+/// 两个转换阈值留出滞回区，避免增量增删在边界反复转换。
+enum Posting {
+    Sparse(HashSet<u32>),
+    Dense { words: Vec<u64>, count: usize },
+}
+
+impl Default for Posting {
+    fn default() -> Self {
+        Self::Sparse(HashSet::new())
+    }
+}
+
+impl Posting {
+    fn len(&self) -> usize {
+        match self {
+            Self::Sparse(ids) => ids.len(),
+            Self::Dense { count, .. } => *count,
+        }
+    }
+
+    fn visit(&self, mut f: impl FnMut(u32)) {
+        match self {
+            Self::Sparse(ids) => ids.iter().copied().for_each(f),
+            Self::Dense { words, .. } => {
+                for (i, &word) in words.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        f(i as u32 * 64 + bits.trailing_zeros());
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, id: u32, slots: usize) {
+        let i = id as usize / 64;
+        match self {
+            Self::Sparse(ids) => {
+                ids.insert(id);
+                if ids.len() >= 128 && ids.len() >= slots / 16 {
+                    let mut words = vec![0; slots.div_ceil(64)];
+                    for &n in ids.iter() {
+                        words[n as usize / 64] |= 1 << (n % 64);
+                    }
+                    *self = Self::Dense {
+                        words,
+                        count: ids.len(),
+                    };
+                }
+            }
+            Self::Dense { words, count } => {
+                if i >= words.len() {
+                    if i > *count {
+                        // 早期密集的字符对隔很久才再次出现，不能为中间大片空槽分配位图。
+                        let mut ids = HashSet::with_capacity(*count + 1);
+                        self.visit(|n| {
+                            ids.insert(n);
+                        });
+                        ids.insert(id);
+                        *self = Self::Sparse(ids);
+                        return;
+                    }
+                    words.resize(i + 1, 0);
+                }
+                let mask = 1 << (id % 64);
+                if words[i] & mask == 0 {
+                    words[i] |= mask;
+                    *count += 1;
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, id: u32) {
+        match self {
+            Self::Sparse(ids) => {
+                ids.remove(&id);
+            }
+            Self::Dense { words, count } => {
+                let word = &mut words[id as usize / 64];
+                let mask = 1 << (id % 64);
+                if *word & mask != 0 {
+                    *word &= !mask;
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+fn pairs(s: &str) -> impl Iterator<Item = (char, char)> + '_ {
+    s.chars().zip(s.chars().skip(1))
+}
+
+impl DocInfo {
+    fn item(&self, folder: bool) -> SortItem<'_> {
+        SortItem {
+            name: &self.name,
+            path: &self.path,
+            size: self.size,
+            mtime: self.mtime,
+            folder,
+        }
+    }
 }
 
 impl Inner {
@@ -52,33 +169,37 @@ impl Inner {
         if let Some(id) = self.by_path.get(path).copied() {
             self.remove(id);
         }
-        let id = self.next;
-        self.next += 1;
-        for g in crate::textutil::bigrams(&lower) {
-            self.grams.entry(g).or_default().insert(id);
+        let id = self.free.pop().unwrap_or_else(|| {
+            let id = self.docs.len() as u32;
+            self.docs.push(None);
+            id
+        });
+        for g in pairs(&lower) {
+            self.grams.entry(g).or_default().insert(id, self.docs.len());
         }
-        self.docs.insert(
-            id,
-            DocInfo {
-                path: path.to_string(),
-                name: name.to_string(),
-                lower,
-                size,
-                mtime,
-            },
-        );
-        self.by_path.insert(path.to_string(), id);
+        let path: Arc<str> = path.into();
+        self.by_path.insert(path.clone(), id);
+        self.docs[id as usize] = Some(DocInfo {
+            path,
+            name: name.into(),
+            lower: lower.into(),
+            ascii: name.is_ascii(),
+            seen: self.scan,
+            size,
+            mtime,
+        });
     }
 
     /// 删除指定 id 的文档及其全部倒排记录。调用方需持有写锁。
     fn remove(&mut self, id: u32) {
-        let Some(doc) = self.docs.remove(&id) else {
+        let Some(doc) = self.docs[id as usize].take() else {
             return;
         };
-        for g in crate::textutil::bigrams(&doc.lower) {
+        self.free.push(id);
+        for g in pairs(&doc.lower) {
             if let Some(set) = self.grams.get_mut(&g) {
-                set.remove(&id);
-                if set.is_empty() {
+                set.remove(id);
+                if set.len() == 0 {
                     self.grams.remove(&g);
                 }
             }
@@ -86,37 +207,88 @@ impl Inner {
         self.by_path.remove(&doc.path);
     }
 
-    /// 计算查询词全部 bigram 的倒排交集。
-    /// 返回 None 语义分两种（Go 同款）：
-    /// - `Err(())`：某个 bigram 无倒排记录 => 不可能子串命中；
-    /// - `Ok(None)`：单字符查询，无需候选过滤；
-    /// - `Ok(Some(set))`：候选 id 集。
-    fn candidates_for(&self, runes: &[char]) -> Result<Option<HashSet<u32>>, ()> {
-        if runes.len() < 2 {
-            return Ok(None);
-        }
-        let mut candidates: Option<HashSet<u32>> = None;
-        for i in 0..=runes.len().saturating_sub(2) {
-            let gram: String = runes[i..i + 2].iter().collect();
-            let set = self.grams.get(&gram).filter(|s| !s.is_empty()).ok_or(())?;
-            match &mut candidates {
-                None => candidates = Some(set.iter().copied().collect()),
-                Some(c) => {
-                    let ids: HashSet<u32> = set.iter().copied().collect();
-                    c.retain(|id| ids.contains(id));
-                    if c.is_empty() {
-                        return Err(());
-                    }
-                }
+    /// 完整子串必然包含每一对相邻字符，最小的倒排表就是充分的候选超集。
+    fn collect_matches<'a>(
+        &'a self,
+        q: &str,
+        filter: &HitFilter,
+        primary: Option<&Inner>,
+        out: &mut Vec<&'a DocInfo>,
+    ) {
+        let mut smallest: Option<&Posting> = None;
+        for g in pairs(q) {
+            let Some(ids) = self.grams.get(&g) else {
+                return;
+            };
+            if smallest.is_none_or(|best| ids.len() < best.len()) {
+                smallest = Some(ids);
             }
         }
-        Ok(candidates)
+        let mut visit = |doc: &'a DocInfo| {
+            if doc.lower.contains(q)
+                && filter.matches(&doc.path, &doc.name, self.kind == "folder")
+                && !primary.is_some_and(|p| p.by_path.contains_key(&doc.path))
+            {
+                out.push(doc);
+            }
+        };
+        if let Some(ids) = smallest
+            && ids.len() < self.docs.len() / 4
+        {
+            ids.visit(|id| {
+                if let Some(doc) = &self.docs[id as usize] {
+                    visit(doc);
+                }
+            });
+        } else {
+            self.docs.iter().flatten().for_each(visit);
+        }
     }
 }
 
 /// 线程安全的名称索引（Go `NameIndex` 等价物）。
 pub struct NameIndex {
     inner: RwLock<Inner>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    Added,
+    Updated,
+    Unchanged,
+}
+
+/// 仅在编码一张表时借用读锁，不克隆路径或构造整张 NameRecord 数组。
+pub(crate) struct SnapshotRows<'a>(pub &'a NameIndex);
+
+impl serde::Serialize for SnapshotRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        #[derive(serde::Serialize)]
+        struct Row<'a> {
+            path: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            display: Option<&'a str>,
+            size: i64,
+            mtime: i64,
+        }
+        let inner = self
+            .0
+            .inner
+            .read()
+            .map_err(|_| serde::ser::Error::custom("名称索引不可读"))?;
+        let mut rows = serializer.serialize_seq(Some(inner.by_path.len()))?;
+        for doc in inner.docs.iter().flatten() {
+            rows.serialize_element(&Row {
+                path: &doc.path,
+                display: (doc.name.as_ref() != crate::textutil::base_name(&doc.path))
+                    .then_some(&doc.name),
+                size: doc.size,
+                mtime: doc.mtime,
+            })?;
+        }
+        rows.end()
+    }
 }
 
 impl NameIndex {
@@ -128,6 +300,67 @@ impl NameIndex {
                 ..Default::default()
             }),
         }
+    }
+
+    /// 每轮文件扫描有独立标记；取消只丢弃当前轮，下一轮不继承旧标记。
+    pub(crate) fn begin_scan(&self) {
+        let mut inner = self.inner.write().unwrap();
+        inner.scan = inner.scan.wrapping_add(1);
+        if inner.scan == 0 {
+            for doc in inner.docs.iter_mut().flatten() {
+                doc.seen = 0;
+            }
+            inner.scan = 1;
+        }
+    }
+
+    /// 借用 walker 的路径，单次加锁查重并更新。普通元数据变动无需重建倒排。
+    pub(crate) fn scan_batch<'a>(
+        &self,
+        records: impl Iterator<Item = (&'a str, i64, i64)>,
+    ) -> Vec<Change> {
+        let mut inner = self.inner.write().unwrap();
+        let scan = inner.scan;
+        records
+            .map(|(path, size, mtime)| {
+                if let Some(&id) = inner.by_path.get(path) {
+                    let doc = inner.docs[id as usize].as_mut().unwrap();
+                    doc.seen = scan;
+                    if doc.size == size && doc.mtime == mtime {
+                        return Change::Unchanged;
+                    }
+                    doc.size = size;
+                    doc.mtime = mtime;
+                    Change::Updated
+                } else {
+                    inner.insert_named(path, crate::textutil::base_name(path), size, mtime);
+                    Change::Added
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn prune_unseen(&self, keep_saf: bool) -> usize {
+        let mut inner = self.inner.write().unwrap();
+        let mut removed = 0;
+        for id in 0..inner.docs.len() {
+            if inner.docs[id].as_ref().is_some_and(|doc| {
+                doc.seen != inner.scan && !(keep_saf && doc.path.starts_with("content://"))
+            }) {
+                inner.remove(id as u32);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub(crate) fn missing_paths(&self, paths: &HashSet<String>) -> Vec<String> {
+        let inner = self.inner.read().unwrap();
+        paths
+            .iter()
+            .filter(|p| !inner.by_path.contains_key(p.as_str()))
+            .cloned()
+            .collect()
     }
 
     /// 将一个名称加入索引；同路径重复加入会先移除旧记录（支持增量重扫）。
@@ -152,8 +385,31 @@ impl NameIndex {
         }
         if let Ok(mut inner) = self.inner.write() {
             for it in items {
-                let name = crate::textutil::base_name(&it.path);
+                let name = it
+                    .display
+                    .as_deref()
+                    .unwrap_or_else(|| crate::textutil::base_name(&it.path));
                 inner.insert_named(&it.path, name, it.size, it.mtime);
+            }
+        }
+    }
+
+    /// 一把读锁补齐全文候选的显示名（可能不同于 URI 末段）、大小和修改时间。
+    /// 调用方只在此回调内填充字段，不在锁内排序或读取正文。
+    pub(crate) fn visit_metadata<T>(
+        &self,
+        items: &mut [T],
+        path: fn(&T) -> &str,
+        apply: fn(&mut T, &str, i64, i64),
+    ) {
+        let Ok(inner) = self.inner.read() else {
+            return;
+        };
+        for item in items {
+            if let Some(&id) = inner.by_path.get(path(item))
+                && let Some(doc) = &inner.docs[id as usize]
+            {
+                apply(item, &doc.name, doc.size, doc.mtime);
             }
         }
     }
@@ -166,8 +422,8 @@ impl NameIndex {
         let mut found = vec![false; paths.len()];
         if let Ok(inner) = self.inner.read() {
             for (i, p) in paths.iter().enumerate() {
-                if let Some(id) = inner.by_path.get(p)
-                    && let Some(d) = inner.docs.get(id)
+                if let Some(id) = inner.by_path.get(p.as_str())
+                    && let Some(d) = &inner.docs[*id as usize]
                 {
                     sizes[i] = d.size;
                     mtimes[i] = d.mtime;
@@ -180,7 +436,10 @@ impl NameIndex {
 
     /// 已索引条目数。
     pub fn count(&self) -> i64 {
-        self.inner.read().map(|i| i.docs.len() as i64).unwrap_or(0)
+        self.inner
+            .read()
+            .map(|i| i.by_path.len() as i64)
+            .unwrap_or(0)
     }
 
     /// 从索引移除一个路径；返回是否存在。
@@ -200,20 +459,24 @@ impl NameIndex {
     /// 仅保留 seen 中的路径，其余全部移除（增量扫描的删除检测）。
     /// 返回被移除的路径列表（供上层联动清理全文库）。
     pub fn remove_except(&self, seen: &HashSet<String>) -> Vec<String> {
+        self.remove_where(|path| !seen.contains(path))
+    }
+
+    pub(crate) fn remove_where(&self, matches: impl Fn(&str) -> bool) -> Vec<String> {
         let Ok(mut inner) = self.inner.write() else {
             return Vec::new();
         };
         let victims: Vec<u32> = inner
-            .docs
+            .by_path
             .iter()
-            .filter(|(_, d)| !seen.contains(&d.path))
-            .map(|(id, _)| *id)
+            .filter(|(p, _)| matches(p.as_ref()))
+            .map(|(_, &id)| id)
             .collect();
-        let removed: Vec<String> = victims
-            .iter()
-            .filter_map(|id| inner.docs.get(id).map(|d| d.path.clone()))
-            .collect();
+        let mut removed = Vec::with_capacity(victims.len());
         for id in victims {
+            if let Some(doc) = &inner.docs[id as usize] {
+                removed.push(doc.path.to_string());
+            }
             inner.remove(id);
         }
         removed
@@ -225,73 +488,90 @@ impl NameIndex {
             inner.docs.clear();
             inner.by_path.clear();
             inner.grams.clear();
-            inner.next = 0;
+            inner.free.clear();
         }
     }
 
     /// 按子串查询名称，结果按"名称更短优先、修改时间更新优先"排序，
     /// 截断到 limit。
     pub fn search(&self, q: &str, limit: usize) -> Vec<FileHit> {
-        let mut hits = self.search_all(q, 0).0;
-        hits.truncate(limit);
-        hits
+        self.search_page(
+            None,
+            q,
+            &HitFilter::default(),
+            &PageRequest::original(limit),
+        )
+        .hits
     }
 
-    /// 返回命中（已排序）与命中总数。`cap > 0` 时收集到 cap 条即止，
-    /// total 为"已收集数"（下界近似）—— 审计加固（§6.1）：宽泛查询
-    /// （如 `type:video`）在 50 万文件库可命中数万条，全量物化的瞬时
-    /// 分配达数十 MB，低端机多任务场景有 LMK 风险；调用方（engine::search）
-    /// 传 max(limit*4, 5000)，命中超限时总数语义降为下界（与全文源的
-    /// verify_cap 行为对齐）。`cap == 0` 不设限（持久化导出等内部调用）。
+    /// `cap` 仅控制返回条数，0 表示不限；总数始终精确。
     pub fn search_all(&self, q: &str, cap: usize) -> (Vec<FileHit>, usize) {
-        let ql = crate::textutil::lower_simple(q.trim());
-        if ql.is_empty() {
-            return (Vec::new(), 0);
-        }
-        let inner = match self.inner.read() {
-            Ok(i) => i,
-            Err(_) => return (Vec::new(), 0),
-        };
-        let runes: Vec<char> = ql.chars().collect();
-        let candidates = match inner.candidates_for(&runes) {
-            Ok(c) => c,
-            Err(()) => return (Vec::new(), 0), // 某 bigram 无命中 => 不可能子串匹配
-        };
+        let limit = if cap == 0 { usize::MAX } else { cap };
+        let page = self.search_page(
+            None,
+            q,
+            &HitFilter::default(),
+            &PageRequest::original(limit),
+        );
+        (page.hits, page.total)
+    }
 
-        let mut hits: Vec<FileHit> = Vec::with_capacity(32);
-        for (id, doc) in inner.docs.iter() {
-            if let Some(c) = &candidates
-                && !c.contains(id)
-            {
-                continue;
-            }
-            if doc.lower.contains(&ql) {
-                if cap > 0 && hits.len() >= cap {
-                    // 已达预算：命中数显然超过 cap，不再继续物化。
-                    // total 语义降为下界（调用方 UI 显示近似总数）。
-                    break;
-                }
-                hits.push(FileHit {
-                    path: doc.path.clone(),
-                    name: doc.name.clone(),
-                    size: doc.size,
-                    mtime: doc.mtime,
-                    matched: "name".to_string(),
-                    kind: inner.kind.to_string(),
-                    snippet: String::new(),
-                });
-            }
+    /// 合并同页签的主索引与外部索引。只分配命中引用，只有最终页复制字符串。
+    pub fn search_page(
+        &self,
+        external: Option<&NameIndex>,
+        q: &str,
+        filter: &HitFilter,
+        req: &PageRequest,
+    ) -> PageResult {
+        let q = crate::textutil::lower_simple(q.trim());
+        if q.is_empty() {
+            return PageResult::default();
         }
-
-        // 名称更短（字节长度）优先、修改时间更新优先（Go 同款）
-        hits.sort_by(|a, b| {
-            a.name
-                .len()
-                .cmp(&b.name.len())
-                .then_with(|| b.mtime.cmp(&a.mtime))
+        let Ok(main) = self.inner.read() else {
+            return PageResult::default();
+        };
+        let external = external
+            .filter(|e| !std::ptr::eq(self, *e))
+            .and_then(|e| e.inner.read().ok());
+        let mut docs = Vec::new();
+        main.collect_matches(&q, filter, None, &mut docs);
+        if let Some(ext) = external.as_ref().filter(|e| e.kind == main.kind) {
+            ext.collect_matches(&q, filter, Some(&main), &mut docs);
+        }
+        let total = docs.len();
+        let folder = main.kind == "folder";
+        let page = select_page(&mut docs, req.offset, req.limit, |a, b| {
+            // 默认排序下纯 ASCII 的 UTF-16 长度和小写键已经就绪，避免逐对重新转换。
+            if req.sort == SortKey::NameLength && a.ascii && b.ascii {
+                return crate::sort::compare_ascii_length(
+                    req.descending,
+                    a.item(folder),
+                    b.item(folder),
+                    &a.lower,
+                    &b.lower,
+                );
+            }
+            req.compare(a.item(folder), b.item(folder))
         });
-        let total = hits.len();
-        (hits, total)
+        let hits = page
+            .iter()
+            .map(|d| FileHit {
+                path: d.path.to_string(),
+                name: d.name.to_string(),
+                size: d.size,
+                mtime: d.mtime,
+                matched: "name".into(),
+                kind: main.kind.into(),
+                snippet: String::new(),
+            })
+            .collect();
+        PageResult {
+            hits,
+            total,
+            total_exact: true,
+            has_more: req.offset.saturating_add(req.limit) < total,
+        }
     }
 
     // ------------------------------------------------------------ 持久化
@@ -304,31 +584,34 @@ impl NameIndex {
         };
         inner
             .docs
-            .values()
+            .iter()
+            .flatten()
             .map(|d| NameRecord {
-                path: d.path.clone(),
+                path: d.path.to_string(),
+                display: (d.name.as_ref() != crate::textutil::base_name(&d.path))
+                    .then(|| d.name.clone()),
                 size: d.size,
                 mtime: d.mtime,
             })
             .collect()
     }
 
-    /// 导入记录（快照恢复用，Go `importRecords` 同款：
-    /// 名字取路径末段，防御性跳过空路径/空名与重复路径）。
+    /// 恢复时优先使用显式显示名，未存储时退回路径末段。
     pub fn import_records(&self, recs: &[NameRecord]) {
         if recs.is_empty() {
             return;
         }
         if let Ok(mut inner) = self.inner.write() {
+            inner.docs.reserve(recs.len());
+            inner.by_path.reserve(recs.len());
             for r in recs {
                 if r.path.is_empty() {
                     continue;
                 }
-                let base = crate::textutil::base_name(&r.path);
-                let lower = crate::textutil::lower_simple(base);
-                if lower.is_empty() {
-                    continue;
-                }
+                let base = r
+                    .display
+                    .as_deref()
+                    .unwrap_or_else(|| crate::textutil::base_name(&r.path));
                 inner.insert_named(&r.path, base, r.size, r.mtime);
             }
         }
@@ -344,6 +627,7 @@ mod tests {
     fn rec(path: &str, size: i64, mtime: i64) -> NameRecord {
         NameRecord {
             path: path.into(),
+            display: None,
             size,
             mtime,
         }
@@ -409,6 +693,66 @@ mod tests {
     }
 
     #[test]
+    fn dense_postings_handle_repeated_pairs_deletion_and_sparse_growth() {
+        let mut p = Posting::default();
+        for id in 0..256 {
+            p.insert(id, 256);
+            p.insert(id, 256);
+        }
+        assert!(matches!(p, Posting::Dense { .. }));
+        assert_eq!(p.len(), 256);
+        for id in (0..256).step_by(2) {
+            p.remove(id);
+            p.remove(id);
+        }
+        let mut actual = HashSet::new();
+        p.visit(|id| {
+            actual.insert(id);
+        });
+        assert_eq!(actual, (1..256).step_by(2).collect());
+        p.insert(500_000, 500_001);
+        assert!(matches!(p, Posting::Sparse(_)));
+        assert_eq!(p.len(), 129);
+    }
+
+    #[test]
+    fn aborted_scan_marks_cannot_protect_missing_files_in_next_scan() {
+        let idx = NameIndex::new("file");
+        idx.add("/x/keep", 1, 2);
+        idx.begin_scan();
+        idx.scan_batch([("/x/aborted", 1, 2)].into_iter());
+        idx.begin_scan();
+        idx.scan_batch([("/x/keep", 3, 4)].into_iter());
+        assert_eq!(idx.prune_unseen(false), 1);
+        assert!(idx.search("aborted", 1).is_empty());
+        assert_eq!(idx.search("keep", 1)[0].size, 3);
+    }
+
+    #[test]
+    fn reused_ids_do_not_leak_old_grams_or_disturb_tied_pages() {
+        let idx = NameIndex::new("file");
+        for n in (0..100).rev() {
+            idx.add_named(&format!("/{n:02}"), "aaaa", 1, 1);
+        }
+        for n in 0..100 {
+            let path = format!("/{n:02}");
+            assert!(idx.remove_path(&path));
+            idx.add_named(&path, "报告", 1, 1);
+        }
+        assert_eq!(idx.inner.read().unwrap().docs.len(), 100);
+        assert_eq!(idx.search_all("aa", 5).1, 0);
+        assert_eq!(idx.search_all("报告", 5).1, 100);
+        let mut req = PageRequest::original(7);
+        for start in (0..100).step_by(7) {
+            req.offset = start;
+            let page = idx.search_page(None, "报告", &HitFilter::default(), &req);
+            for (i, hit) in page.hits.iter().enumerate() {
+                assert_eq!(hit.path, format!("/{:02}", start + i));
+            }
+        }
+    }
+
+    #[test]
     fn lookup_batch_and_remove() {
         let idx = NameIndex::new("file");
         idx.add("/x/a.txt", 11, 111);
@@ -467,6 +811,18 @@ mod tests {
         // reset 后可继续使用
         idx.add("/x/b.txt", 1, 1);
         assert_eq!(idx.search_all("b", 0).1, 1);
+    }
+
+    #[test]
+    fn snapshot_preserves_uri_names_and_accepts_old_records() {
+        let src = NameIndex::new("file");
+        src.add_named("content://provider/42", "纪要.pdf", 1, 9);
+        let records = serde_json::to_string(&src.export_records()).unwrap();
+        let dst = NameIndex::new("file");
+        dst.import_records(&serde_json::from_str::<Vec<NameRecord>>(&records).unwrap());
+        dst.import_records(&[serde_json::from_str(r#"{"path":"/x/纪要.txt"}"#).unwrap()]);
+        assert_eq!(dst.search_all("纪要", 0).1, 2);
+        assert_eq!(dst.search(".pdf", 1)[0].path, "content://provider/42");
     }
 
     #[test]

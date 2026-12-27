@@ -50,16 +50,18 @@ pub mod parsequeue;
 pub mod persist;
 pub mod query;
 pub mod registry;
+pub mod search_page;
 pub mod segment;
+pub mod sort;
 pub mod textutil;
 pub mod types;
 pub mod walker;
 
 /// FFI ABI 版本：JSON 契约或方法签名发生不兼容变更时 +1。
 /// Kotlin 侧启动时可校验（阶段④接入），不一致即提示重装/反馈。
-pub const ABI_VERSION: i32 = 1;
+pub const ABI_VERSION: i32 = 2;
 
-/// 展示用完整版本串，例如 `0.1.0-alpha.1 (rust, abi=1)`。
+/// 展示用完整版本串，例如 `0.1.0-alpha.1 (rust, abi=2)`。
 pub fn engine_version() -> String {
     format!("{} (rust, abi={})", env!("CARGO_PKG_VERSION"), ABI_VERSION)
 }

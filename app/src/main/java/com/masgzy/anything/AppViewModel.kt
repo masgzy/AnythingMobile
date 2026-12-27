@@ -5,11 +5,13 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.provider.Settings
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.masgzy.anything.BuildConfig
 import com.masgzy.anything.data.AppSettings
+import com.masgzy.anything.data.AndroidDataFiles
 import com.masgzy.anything.data.EngineRepository
 import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.IndexScope
@@ -17,17 +19,22 @@ import com.masgzy.anything.data.IndexStats
 import com.masgzy.anything.data.ScanPhase
 import com.masgzy.anything.data.ScanSummary
 import com.masgzy.anything.data.SafDirs
+import com.masgzy.anything.data.SearchPageState
+import com.masgzy.anything.data.SearchPager
 import com.masgzy.anything.data.SettingsRepository
 import com.masgzy.anything.data.ShizukuAccess
 import com.masgzy.anything.data.ThemeMode
-import com.masgzy.anything.data.UiHit
 import com.masgzy.anything.data.UpdateRepository
 import com.masgzy.anything.log.AppLogger
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import java.io.File
@@ -44,7 +51,6 @@ import java.io.File
  * 扫描速度（v0.3）：索引随快照磁盘持久化，进入应用时恢复即搜，
  * 自动增量扫描只处理变动文件，通常一闪而过。
  */
-@OptIn(FlowPreview::class)
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val repo = EngineRepository(application)
@@ -53,8 +59,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _settings = MutableStateFlow(settingsRepo.load())
     val settings: MutableStateFlow<AppSettings> = _settings
 
-    /** 搜索词流：防抖后统一进入引擎查询。 */
-    private val queryFlow = MutableStateFlow("")
+    internal val searchPages = SearchPager(viewModelScope, repo::searchPage)
 
     /** Shizuku/Stellar 特权通道状态（设置页展示与授权入口）。 */
     val shizukuState: StateFlow<ShizukuAccess.State> = ShizukuAccess.state
@@ -92,18 +97,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** 自动扫描防抖时间戳（毫秒）。 */
     private var lastAutoScanAt = 0L
 
-    /** Android/data 特权枚举进行中标记（防重入）。 */
-    @Volatile
-    private var refreshingAndroidData = false
+    // 物理扫描、SAF 同步与删除互斥。Android/data 枚举在锁外执行，提交前检查代次。
+    private val indexWrites = Mutex()
+    private var externalJob: Job? = null
+    private val externalRevision = java.util.concurrent.atomic.AtomicLong()
 
     init {
         ShizukuAccess.init(application)
         // 日志等级：设置加载后立即生效（后续变更在 updateSettings 内同步）
         AppLogger.level = _settings.value.logLevel
         AppLogger.i(TAG, "app start, logLevel=${AppLogger.levelName(AppLogger.level)}")
-        viewModelScope.launch {
-            queryFlow.debounce(150).collect { repo.search(it) }
-        }
         // 引擎从后台线程就绪时，主动补一次自动扫描：
         // 冷启动时首个 ON_RESUME 往往早于引擎就绪，若不补发，
         // 本次进入应用的自动索引更新会被跳过。
@@ -117,11 +120,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     autoScanIfNeed()
                     refreshExternalCount()
                     refreshIndexStats()
+                    if (!_settings.value.scanAndroidData || !_settings.value.autoScanOnEnter) refreshAndroidData()
                 }
                 if (st.lastSummary != null && st.lastSummary !== lastSummarySeen) {
                     lastSummarySeen = st.lastSummary
-                    AppLogger.d(TAG, "summary#${st.lastSummary!!.seq} -> refreshAndroidData")
-                    refreshAndroidData()
+                    AppLogger.d(TAG, "summary#${st.lastSummary.seq} -> refreshAndroidData")
+                    searchPages.refresh()
+                    if (!st.lastSummary.cancelled || !_settings.value.scanAndroidData) refreshAndroidData()
                     refreshIndexStats()
                 }
                 wasReady = st.ready
@@ -178,7 +183,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** 悬浮分页底栏（默认开）。 */
     fun setShowPaginator(v: Boolean) = updateSettings { s -> s.copy(showPaginator = v) }
 
-    /** 设计风格：Material Design 3 / Miuix（HyperOS 风格，alpha28）。 */
+    /** 设计风格：Material Design 3 / Miuix / Mochi。 */
     fun setDesignStyle(v: DesignStyle) = updateSettings { s -> s.copy(designStyle = v) }
 
     /** 液态玻璃仅用于悬浮底栏。 */
@@ -210,37 +215,56 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startScan(incremental: Boolean) {
         val context = getApplication<Application>()
-        // IO 线程：startScan 内部的 isIndexEmpty() 会同步走 stats()（JNI + JSON），
-        // engine.startScan 本身也涉及跨界调用，均不回占主线程
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
+            if (repo.state.value.phase != ScanPhase.IDLE) return@launch
+            indexWrites.lock()
+            try {
+                if (!repo.hasEngine || repo.state.value.phase != ScanPhase.IDLE) return@launch
                 val s = _settings.value
-                when (s.indexScope) {
-                    // 仅目录：全部可映射为物理路径时只扫这些根（复用常规
-                    // 遍历/解析管线，增量语义不变）；存在不可映射目录时
-                    // 索引由 SAF 注入通道负责（目录页手动同步），此处不动
-                    IndexScope.DIRS_ONLY -> {
-                        if (s.searchDirs.isNotEmpty()) {
-                            val mapped = s.searchDirs.map { SafDirs.treeToPath(context, it) }
-                            if (mapped.all { it != null }) {
-                                repo.startScan(mapped.filterNotNull().toTypedArray(), incremental)
-                                return@runCatching
-                            }
-                            if (!StoragePermissions.hasStorageAccess(context) ||
-                                mapped.any { it == null }
-                            ) {
-                                return@runCatching // SAF 通道管理的索引，不按全盘重建覆盖
-                            }
-                        }
-                        // 仅目录但目录清单为空：无可扫范围，不启动全盘兜底
-                        repo.setStatusText("尚未授权任何目录，请先在「目录」页添加")
-                    }
-                    // 仅全盘 / 全盘+目录：常规扫描均按全盘根进行；差异在
-                    // 「同步索引」是否额外 SAF 注入虚拟目录（见 syncDirIndex），
-                    // 与 Android/data 特权条目的收录联动无关
-                    IndexScope.FULL_DISK_ONLY, IndexScope.FULL_DISK_AND_DIRS ->
-                        repo.startScan(StoragePermissions.scanRoots(context), incremental)
+                val access = StoragePermissions.hasStorageAccess(context)
+                val dirs = if (s.indexScope == IndexScope.FULL_DISK_ONLY) emptyList() else s.searchDirs
+                val mapped = dirs.map { SafDirs.treeToPath(context, it) }
+                val disk = access && s.indexScope != IndexScope.DIRS_ONLY
+                val physicalOnly = access && !disk && mapped.all { it != null }
+                val roots = when {
+                    disk -> StoragePermissions.scanRoots(context)
+                    physicalOnly -> mapped.filterNotNull().toTypedArray()
+                    else -> emptyArray()
                 }
+                // 仅目录混合来源、或没有全盘权限时，所有已授权树统一由 SAF 接管。
+                val saf = when {
+                    disk -> dirs.filterIndexed { i, _ -> mapped[i] == null }
+                    physicalOnly -> emptyList()
+                    else -> dirs
+                }
+                if (roots.isEmpty() && saf.isEmpty()) {
+                    repo.setStatusText("请先授予文件访问权限或添加搜索目录")
+                    return@launch
+                }
+                if (roots.isNotEmpty()) {
+                    if (!repo.startScan(roots, incremental, keepSaf = saf.isNotEmpty())) return@launch
+                    val done = repo.state.first { it.phase == ScanPhase.IDLE }
+                    if (done.lastSummary?.cancelled != false) return@launch
+                }
+                // 虚拟目录由手动同步刷新，物理增量扫描不会把 URI 当作已删除文件。
+                if (incremental || saf.isEmpty()) return@launch
+                repo.setStatusText("正在遍历授权目录…")
+                val json = SafDirs.collectEntries(context, saf, repo::extractDoc) { n ->
+                    repo.setStatusText("已收录 $n 项…")
+                }
+                if (!isActive || s.searchDirs != _settings.value.searchDirs || s.indexScope != _settings.value.indexScope) return@launch
+                if (json == null) {
+                    repo.setStatusText("目录授权已失效，请重新添加")
+                } else if (!repo.ingest(if (disk) "{\"saf\":$json}" else json)) {
+                    repo.setStatusText("引擎忙，稍后再试")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.e(TAG, "目录同步失败", e)
+                repo.setStatusText("目录同步失败，请检查授权")
+            } finally {
+                indexWrites.unlock()
             }
         }
     }
@@ -271,78 +295,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      *    （DocumentsProvider 虚拟目录，全盘扫描覆盖不到）逐个 SAF 注入；
      *    可映射目录已被全盘覆盖，跳过以免重复遍历。
      */
-    fun syncDirIndex() {
-        val context = getApplication<Application>()
-        val s = _settings.value
-        if (repo.state.value.phase != com.masgzy.anything.data.ScanPhase.IDLE) return
-        when (s.indexScope) {
-            IndexScope.FULL_DISK_ONLY -> {
-                startScan(incremental = false)
-                return
-            }
-            IndexScope.DIRS_ONLY -> if (s.searchDirs.isEmpty()) {
-                repo.setStatusText("尚未授权任何目录")
-                return
-            }
-            IndexScope.FULL_DISK_AND_DIRS -> if (s.searchDirs.isEmpty()) {
-                startScan(incremental = false)
-                return
-            }
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            val mapped = s.searchDirs.map { SafDirs.treeToPath(context, it) }
-            val fullDiskOk = StoragePermissions.hasStorageAccess(context)
-            val allMapped = mapped.all { it != null }
-            // 1) 常规管线段：可全盘则全盘重建；仅目录模式且全部可映射则只扫目录
-            val scannedPhysical = if (s.indexScope == IndexScope.FULL_DISK_AND_DIRS && fullDiskOk) {
-                repo.startScan(StoragePermissions.scanRoots(context), incremental = false)
-                // 等本轮扫描结束再注入（引擎扫描互斥，Ingest 在扫描中会被拒绝）
-                while (repo.state.value.phase != com.masgzy.anything.data.ScanPhase.IDLE) {
-                    delay(200)
-                }
-                true
-            } else if (allMapped) {
-                val roots = mapped.filterNotNull().toTypedArray()
-                if (roots.isNotEmpty()) {
-                    repo.startScan(roots, incremental = false)
-                    while (repo.state.value.phase != com.masgzy.anything.data.ScanPhase.IDLE) {
-                        delay(200)
-                    }
-                }
-                true
-            } else {
-                false
-            }
-            // 2) SAF 注入段：存在不可映射目录（或常规段未能覆盖）时逐个收集注入；
-            //    全盘+目录模式下仅处理不可映射的虚拟目录
-            val pendingIndices = s.searchDirs.indices.filter { i ->
-                when {
-                    s.indexScope == IndexScope.FULL_DISK_AND_DIRS -> mapped[i] == null && fullDiskOk
-                    scannedPhysical -> false
-                    else -> mapped[i] == null
-                }
-            }
-            if (pendingIndices.isEmpty()) {
-                if (!scannedPhysical && s.searchDirs.isEmpty()) {
-                    repo.setStatusText("尚未授权任何目录")
-                }
-                return@launch
-            }
-            if (!scannedPhysical) repo.setStatusText("正在遍历目录…")
-            val uris = pendingIndices.map { s.searchDirs[it] }
-            val json = SafDirs.collectEntries(
-                context,
-                uris,
-                extractDoc = { name, bytes -> repo.extractDoc(name, bytes) },
-                onProgress = { n -> repo.setStatusText("已收录 $n 项…") },
-            )
-            if (json == null) {
-                repo.setStatusText("目录授权已失效，请重新添加")
-            } else if (!repo.ingest(json)) {
-                repo.setStatusText("引擎忙，稍后再试")
-            }
-        }
-    }
+    fun syncDirIndex() = startScan(incremental = false)
 
     // ---- Android/data 扩展扫描（Shizuku/Stellar 特权通道） ----
 
@@ -380,14 +333,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      *  开启立即枚举；关闭清空扩展条目（随快照同步）。 */
     fun setAndroidDataEnabled(on: Boolean) {
         updateSettings { s -> s.copy(scanAndroidData = on) }
-        if (on) {
-            refreshAndroidData()
-        } else {
-            viewModelScope.launch(Dispatchers.IO) {
-                repo.replaceExternalEntries("", emptyList(), emptyList())
-                refreshExternalCount()
-            }
-        }
+        refreshAndroidData()
     }
 
     /** 发起 Shizuku/Stellar 授权（设置页授权按钮）。 */
@@ -408,45 +354,53 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 经 Shizuku/Stellar 枚举 /Android/data 并喂给引擎扩展索引。
-     * 前置：开关开启 + 已授权 + 引擎空闲；不满足则静默跳过。
-     * 引擎扫描中时引擎会拒绝替换 —— 因此枚举固定在扫描收尾后触发。
-     */
+    /** 旧枚举即使晚于关闭、删除或新一轮刷新返回，也不能回填过期清单。 */
     fun refreshAndroidData() {
-        if (!_settings.value.scanAndroidData) return
-        if (ShizukuAccess.state.value.status != ShizukuAccess.Status.GRANTED) return
+        externalJob?.cancel()
+        val revision = externalRevision.incrementAndGet()
         if (!repo.hasEngine) return
-        if (repo.state.value.phase != ScanPhase.IDLE) return
-        if (refreshingAndroidData) return
-        refreshingAndroidData = true
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
+        externalJob = viewModelScope.launch(Dispatchers.IO) {
+            if (!_settings.value.scanAndroidData) {
+                indexWrites.withLock {
+                    repo.state.first { it.phase == ScanPhase.IDLE }
+                    if (!isActive || revision != externalRevision.get() || _settings.value.scanAndroidData) return@launch
+                    if (repo.externalCount() > 0 && repo.replaceExternalEntries("", emptyList(), emptyList())) {
+                        refreshSearch()
+                    }
+                    refreshExternalCount()
+                }
+                return@launch
+            }
+            if (ShizukuAccess.ready && repo.state.value.phase == ScanPhase.IDLE) {
                 val base = Environment.getExternalStorageDirectory()?.absolutePath
                     ?: return@launch
                 val root = "$base/Android/data"
                 AppLogger.i(TAG, "refreshAndroidData: enumerating via shizuku root=$root")
                 repo.setStatusText("正在通过 Shizuku 读取 Android/data…")
                 val dirs = ShizukuAccess.listTree(root, "d")
+                if (!isActive || revision != externalRevision.get()) return@launch
                 val files = ShizukuAccess.listTree(root, "f")
+                if (!isActive || revision != externalRevision.get()) return@launch
                 if (dirs == null || files == null) {
                     AppLogger.w(TAG, "refreshAndroidData: listTree failed (shizuku not running/denied)")
                     repo.setStatusText("Android/data 读取失败：请确认 Shizuku/Stellar 正在运行且已授权")
                     return@launch
                 }
-                val ok = repo.replaceExternalEntries(root, dirs, files)
+                val ok = indexWrites.withLock {
+                    if (!isActive || revision != externalRevision.get() || !_settings.value.scanAndroidData || !ShizukuAccess.ready) return@launch
+                    repo.replaceExternalEntries(root, dirs, files)
+                }
                 AppLogger.i(
                     TAG,
                     "refreshAndroidData: replace ok=$ok dirs=${dirs.size} files=${files.size}"
                 )
                 if (ok) {
+                    refreshSearch()
                     refreshExternalCount()
                     repo.setStatusText("已收录 Android/data ${dirs.size + files.size} 项")
                 } else {
                     repo.setStatusText("扩展索引更新失败（引擎忙或不可用，稍后自动重试）")
                 }
-            } finally {
-                refreshingAndroidData = false
             }
         }
     }
@@ -463,10 +417,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- 搜索 ----
-
-    fun search(query: String) {
-        queryFlow.value = query
+    /** IO 线程修改索引后，回主线程刷新届时正在查看的页，而非操作开始时的页。 */
+    private fun refreshSearch() {
+        viewModelScope.launch { searchPages.refresh() }
     }
 
     // ---- 结果操作 ----
@@ -481,50 +434,73 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.shareFile(path) }
     }
 
-    /**
-     * 删除文件/目录（递归）并同步索引；IO 线程执行。
-     * 目录会连同全部后代一起删除（walkBottomUp 自底向上），
-     * 且所有成功删除的路径（含子文件）都会从索引同步移除，
-     * 避免删目录后子文件残留在结果里。完成后刷新当前搜索结果。
-     */
-    fun deleteItems(paths: List<String>) {
-        if (paths.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val removedFromIndex = mutableListOf<String>()
-            var failed = 0
-            for (p in paths) {
-                val f = File(p)
-                // 自底向上枚举（目录自身在最后）；失败时依然尽力删除其余条目
-                val targets = runCatching {
-                    if (f.isDirectory) f.walkBottomUp().toList() else listOf(f)
-                }.getOrDefault(emptyList())
-                if (targets.isEmpty()) {
-                    failed++
-                    continue
+    private fun deletionNotice(message: String) {
+        viewModelScope.launch { Toast.makeText(getApplication(), message, Toast.LENGTH_LONG).show() }
+    }
+
+    /** 只处理当前页已确认的目标；特权文件不回退到普通删除，也不自动重放。 */
+    internal fun deleteItems(from: SearchPageState?, paths: Collection<String>) {
+        if (!searchPages.canDelete(from, paths)) return
+        val hits = from?.page?.hits?.filter { it.path in paths } ?: return
+        val restricted = hits.any { AndroidDataFiles.isUnderData(it.path) }
+        if (hits.any { !it.path.startsWith('/') }) return deletionNotice("暂不支持删除文件提供器中的项目")
+        if (restricted) {
+            if (hits.any { it.isFolder }) return deletionNotice("不支持删除 Android/data 目录，请只选择文件")
+            if (android.os.Build.VERSION.SDK_INT < 26) return deletionNotice("删除 Android/data 文件需要 Android 8 或更高版本")
+            if (!_settings.value.scanAndroidData || !ShizukuAccess.ready) return deletionNotice("请开启 Android/data 扫描并授权 Shizuku 或 Stellar")
+        }
+        viewModelScope.launch {
+            if (!indexWrites.tryLock()) return@launch deletionNotice("索引更新或文件操作中，请稍后再试")
+            try {
+                if (repo.state.value.phase != ScanPhase.IDLE || !searchPages.canDelete(from, paths)) {
+                    return@launch deletionNotice("索引或当前页已改变，请重新选择")
                 }
-                var allDeleted = true
-                for (t in targets) {
-                    if (runCatching { t.delete() }.getOrDefault(false)) {
-                        removedFromIndex.add(t.absolutePath)
-                    } else {
-                        allDeleted = false
+                val removed = mutableSetOf<String>()
+                var failed = 0
+                val indexed = withContext(Dispatchers.IO) {
+                    for (hit in hits) {
+                        val p = hit.path
+                        if (p in removed) continue
+                        if (AndroidDataFiles.isUnderData(p)) {
+                            if (_settings.value.scanAndroidData && ShizukuAccess.deleteDataFile(p)) {
+                                removed.add(p)
+                            } else failed++
+                        } else if (!deleteLocal(File(p), hit.isFolder, removed)) failed++
                     }
+                    if (removed.isEmpty()) 0 else repo.removePaths(removed.toList())
                 }
-                if (!allDeleted) failed++
-            }
-            if (removedFromIndex.isNotEmpty()) {
-                repo.removePaths(removedFromIndex)
-                // 刷新当前结果。
-                // 注意：不能走 queryFlow —— StateFlow 对相同值不重发，
-                // collect 永不触发（这正是旧版"删除后不刷新、重新搜一遍才
-                // 消失"的根因），改为直接调用搜索。
-                runCatching { repo.search(queryFlow.value) }
-            }
-            if (failed > 0) {
-                repo.setStatusText("有 $failed 项删除失败（可能被占用或只读）")
+                if (restricted && externalJob?.isActive == true) refreshAndroidData()
+                if (removed.isNotEmpty()) {
+                    searchPages.refresh()
+                    refreshExternalCount()
+                    refreshIndexStats()
+                }
+                deletionNotice(when {
+                    failed > 0 -> "已删除 ${removed.size} 项，另有 $failed 项未确认成功，请检查权限或刷新索引"
+                    indexed < hits.size -> "已删除 ${removed.size} 项，部分索引未同步，请刷新"
+                    else -> "已删除 ${removed.size} 项"
+                })
+            } finally {
+                indexWrites.unlock()
             }
         }
     }
+
+    private fun deleteLocal(file: File, folder: Boolean, removed: MutableSet<String>): Boolean = runCatching {
+        if (file.canonicalPath != file.path || folder != file.isDirectory) return false
+        if (!folder && !file.isFile) return false
+        var ok = true
+        val entries = if (folder) file.walkBottomUp().onEnter {
+            val allowed = !AndroidDataFiles.isUnderData(it.path) && it.canonicalPath == it.path
+            if (!allowed) ok = false
+            allowed
+        }.onFail { _, _ -> ok = false } else sequenceOf(file)
+        for (item in entries) {
+            if (AndroidDataFiles.isUnderData(item.path) || !item.delete()) ok = false
+            else removed.add(item.path)
+        }
+        ok
+    }.getOrDefault(false)
 
     /** 打开目录（系统文件管理器/文档 UI）。失败返回 false 由 UI 提示。 */
     fun openFolder(path: String): Boolean {

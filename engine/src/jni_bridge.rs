@@ -325,6 +325,31 @@ pub extern "system" fn Java_com_masgzy_anything_rust_RustEngine_search<'local>(
     }
 }
 
+/// Kotlin: `external fun searchPage(handle: Long, requestJson: String): String`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_masgzy_anything_rust_RustEngine_searchPage<'local>(
+    mut env: JNIEnv<'local>,
+    _obj: JClass<'local>,
+    handle: jlong,
+    request_json: JString<'local>,
+) -> jstring {
+    let Some(request) = jstr(&mut env, &request_json) else {
+        return std::ptr::null_mut();
+    };
+    match guarded("searchPage", || {
+        with_engine(handle, |eng| eng.search_page(&request))
+    }) {
+        Ok(s) => env
+            .new_string(s)
+            .map(|j| j.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(msg) => {
+            throw(&mut env, &msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 变更通道
 
 /// Kotlin: `external fun removePaths(handle: Long, pathsJson: String): String`

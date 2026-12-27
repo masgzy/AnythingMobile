@@ -39,11 +39,11 @@ private data class HelpSection(val title: String, val examples: List<HelpExample
 
 private const val HELP_OVERVIEW = "搜索页顶部三个页签决定关键词匹配的字段：文件名、Office 文档正文、目录名。下方所有语法在任一页签下都可以使用。"
 
-// 对应 core/query.go 的搜索语法和 typeAliases。
+// 对应 Rust query/fts 的语法与类型别名。
 private val helpSections = listOf(
     HelpSection("基础规则", listOf(
-        HelpExample("合同 模板", "空格分隔多个词，结果需同时包含（AND）"),
-        HelpExample("\"季度 报告\"", "用英文引号包成短语：含空格也作为一个词整体匹配"),
+        HelpExample("合同 模板", "文件名和目录名需包含连续的「合同 模板」；正文只需同时包含两个词，顺序不限"),
+        HelpExample("\"季度 报告\"", "引号可保留名称中的空格；正文仍按空白分词，不限定为连续短语"),
     )),
     HelpSection("type: 限定文件类别", listOf(
         HelpExample("type:视频 会议记录", "只搜视频类文件，且包含「会议记录」"),
@@ -66,10 +66,12 @@ private val helpSections = listOf(
     HelpSection("组合示例", listOf(
         HelpExample("type:doc 预算 dir:工作", "工作目录下的文档类文件，包含「预算」"),
         HelpExample("type:音乐 type:图片 旅行", "包含「旅行」的音乐或图片（多 type: 取 OR）"),
-        HelpExample("\"进度 汇报\" dir:Download", "下载目录下正文或文件名包含完整短语「进度 汇报」的文档"),
+        HelpExample("\"进度 汇报\" dir:Download", "在文件名页查找下载目录下名称含「进度 汇报」的文件"),
     )),
     HelpSection("注意事项", notes = listOf(
-        "只有 type:/dir: 而没有关键词的查询无效。按类别浏览文件请用搜索页底部的 ∞ 类别快筛。",
+        "type:/dir: 需要搭配关键词使用，底部的类别快筛会进一步缩小结果范围。",
+        "正文显示「至少 N 项」时，表示已验证 N 项，还有候选未核验。翻页后计数会更新。",
+        "每页最多 200 项，全选只选中当前页。",
         "dir:/type: 是用来缩小范围的过滤器；关键词匹配哪个字段仍由当前页签决定。",
     )),
 )

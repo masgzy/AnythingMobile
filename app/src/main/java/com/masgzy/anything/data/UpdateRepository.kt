@@ -17,7 +17,7 @@ import java.net.URL
  *  - 仅在协程里经 [Dispatchers.IO] 调用，8 秒连接/读取超时，异常由调用方兜底；
  *  - 版本比较用结构化元组而非 ImageToolbox 的"拍平成整数"法 —— 拍平法在
  *    alpha9→alpha10 进位时位数不同会误判（10019 padEnd 后 > 100110），
- *    元组逐段比较对任意位数/未来 beta、rc、正式版都正确。
+ *    元组逐段比较也适用于 beta、rc 和正式版。
  */
 object UpdateRepository {
 
@@ -73,47 +73,40 @@ object UpdateRepository {
         }
     }
 
-    /**
-     * 远端版本是否比当前版本更新。
-     *
-     * 解析规则（对 `1.0.0-alpha23` 与 tag `v1.0.0-alpha23` 一视同仁）：
-     *  - 去掉 `v`/`V` 前缀，按 `-` 拆成「数字段 + 预发布段」；
-     *  - 数字段 1.0.0 逐段转 Int 比较；
-     *  - 预发布段映射 stage：alpha=1 / beta=2 / rc=3 / 正式版=4（正式版 > 一切预发布），
-     *    同 stage 再比数字（alpha9 < alpha10，拍平法在此会翻车）；
-     *  - 无法解析的字符串不抛错，返回 false（视为无需更新，宁可漏报不误弹）。
-     */
+    // Gradle 会把 -ci 追加在版本名末尾：既可能是 alpha31-ci，也可能是 alpha31+sig-ci。
+    // 构建元数据和 CI 标记只校验格式，不参与排序。
+    private val versionPattern = Regex(
+        """[vV]?([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?""" +
+            """(?:-(alpha|beta|rc)([0-9]+))?(?:-ci)?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*+)?""",
+    )
+
+    /** 依次比较主、次、补丁、阶段、阶段编号；任一版本不合法时不提示更新。 */
     fun isNewer(remote: String, current: String = BuildConfig.VERSION_NAME): Boolean {
         val r = parseVersion(remote) ?: return false
         val c = parseVersion(current) ?: return false
-        for (i in 0 until maxOf(r.size, c.size)) {
-            val rv = r.getOrNull(i) ?: 0
-            val cv = c.getOrNull(i) ?: 0
-            if (rv != cv) return rv > cv
+        for (i in r.indices) {
+            if (r[i] != c[i]) return r[i] > c[i]
         }
         return false
     }
 
-    /** `v1.0.0-alpha23` -> [1, 0, 0, 1, 23]；`1.0.0` -> [1, 0, 0, 4, 0]。 */
+    /** 保留原有的 1–3 段数字写法，缺失的次版本和补丁位补零，避免阶段号错位。 */
     private fun parseVersion(raw: String): List<Int>? {
-        val v = raw.trim().removePrefix("v").removePrefix("V")
-        val (numericPart, stagePart) = if ('-' in v) {
-            v.substringBefore('-') to v.substringAfter('-', "")
-        } else {
-            v to ""
-        }
-        val numeric = numericPart.split('.').map { it.toIntOrNull() ?: return null }
-        if (numeric.size !in 1..3) return null
-        val (stage, stageNum) = when {
-            stagePart.isEmpty() -> 4 to 0
-            stagePart.startsWith("alpha") ->
-                1 to (stagePart.removePrefix("alpha").toIntOrNull() ?: 0)
-            stagePart.startsWith("beta") ->
-                2 to (stagePart.removePrefix("beta").toIntOrNull() ?: 0)
-            stagePart.startsWith("rc") ->
-                3 to (stagePart.removePrefix("rc").toIntOrNull() ?: 0)
+        val (major, minor, patch, label, number) =
+            versionPattern.matchEntire(raw.trim())?.destructured ?: return null
+        val stage = when (label) {
+            "alpha" -> 1
+            "beta" -> 2
+            "rc" -> 3
+            "" -> 4
             else -> return null
         }
-        return numeric + stage + stageNum
+        return listOf(
+            major.toIntOrNull() ?: return null,
+            minor.ifEmpty { "0" }.toIntOrNull() ?: return null,
+            patch.ifEmpty { "0" }.toIntOrNull() ?: return null,
+            stage,
+            number.ifEmpty { "0" }.toIntOrNull() ?: return null,
+        )
     }
 }

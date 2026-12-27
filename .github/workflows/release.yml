@@ -35,12 +35,14 @@ jobs:
       - name: Build Rust libraries
         run: chmod +x engine/build-so.sh && ./engine/build-so.sh
       - name: Run release tests
-        run: ./gradlew :app:testStandardDebugUnitTest --no-daemon
+        run: ./gradlew :app:testStandardDebugUnitTest :app:testOfflineDebugUnitTest --no-daemon
       - name: Build unsigned Release APKs
         run: ./gradlew :app:assembleStandardRelease :app:assembleOfflineRelease --no-daemon
       - name: Rename unsigned APKs to stable public filenames
         run: |
           VERSION=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -1)
+          test "v$VERSION" = "$GITHUB_REF_NAME"
+          test -s "docs/releases/$GITHUB_REF_NAME.md"
           ROOT=app/build/outputs/apk
           mkdir -p "$ROOT/renamed"
           for f in "$ROOT"/*/release/*-release-unsigned.apk; do
@@ -49,18 +51,22 @@ jobs:
             case "$f" in *offline*) SUFFIX=_offline ;; *) SUFFIX= ;; esac
             mv "$f" "$ROOT/renamed/AnythingMobile-$VERSION-$ABI$SUFFIX-unsigned.apk"
           done
-          test -n "$(ls "$ROOT"/renamed/*-unsigned.apk 2>/dev/null)"
+          for abi in arm64-v8a armeabi-v7a x86_64 universal; do
+            for suffix in '' _offline; do
+              test -s "$ROOT/renamed/AnythingMobile-$VERSION-$abi$suffix-unsigned.apk"
+            done
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: unsigned-release-apks
           path: app/build/outputs/apk/renamed/*-unsigned.apk
           if-no-files-found: error
       - name: Upload R8 mapping file
-        if: hashFiles('app/build/outputs/mapping/release/mapping.txt') != ''
+        if: hashFiles('app/build/outputs/mapping/*Release/mapping.txt') != ''
         uses: actions/upload-artifact@v7
         with:
           name: release-mapping
-          path: app/build/outputs/mapping/release/mapping.txt
+          path: app/build/outputs/mapping/*Release/mapping.txt
           if-no-files-found: warn
 
   sign-release:
@@ -106,14 +112,14 @@ jobs:
             name=$(basename "$APK" | sed 's/-unsigned\.apk$/.apk/')
             aligned="signed-apks/$name.aligned"
             signed="signed-apks/$name"
-            "$TOOLS/zipalign" -f -p 4 "$APK" "$aligned"
+            "$TOOLS/zipalign" -f -P 16 4 "$APK" "$aligned"
             "$TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-type "$STORE_TYPE" --ks-key-alias "$KEY_ALIAS" \
               --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$signed" "$aligned"
             rm -f "$aligned"
-            "$TOOLS/zipalign" -c 4 "$signed"
+            "$TOOLS/zipalign" -c -P 16 4 "$signed"
             "$TOOLS/apksigner" verify --verbose --print-certs "$signed"
           done < <(find unsigned-apks -type f -name '*.apk' -print0)
-          test "$count" -gt 0 || { echo "::error::No APKs found"; exit 1; }
+          test "$count" -eq 8 || { echo "::error::Expected 8 APKs"; exit 1; }
       - uses: actions/upload-artifact@v7
         with:
           name: signed-release-apks
@@ -126,7 +132,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -140,18 +145,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
-          The replacement signing key is used for this release. The previous shared signing key had a risk of exposure; no actual leak is known. Android treats the replacement signature as a different signer, so installation may require uninstalling the previous app first. CorePatch N may bypass signature verification on compatible devices; compatibility depends on the device and Android version: https://github.com/LSPosed/CorePatch/releases.
-          NOTES
-          gh release create "$GITHUB_REF_NAME" --title "AnythingMobile $GITHUB_REF_NAME — 签名更新" --notes-file "$RUNNER_TEMP/notes.md" --prerelease signed-apks/*.apk
-      - name: Remove legacy Release APK Actions artifacts
-        if: success()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '.artifacts[] | [.id, .name] | @tsv' > "$RUNNER_TEMP/artifacts.tsv"
-          while IFS=$'\t' read -r artifact_id artifact_name; do
-            case "$artifact_name" in
-              AnythingMobile-*.apk ) gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" ;;
-            esac
-          done < "$RUNNER_TEMP/artifacts.tsv"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "AnythingMobile $GITHUB_REF_NAME" \
+            --notes-file "docs/releases/$GITHUB_REF_NAME.md" --prerelease signed-apks/*.apk

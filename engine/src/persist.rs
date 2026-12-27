@@ -6,7 +6,7 @@
 //! 3. "重建索引"等全量模式结束后同样覆盖旧快照。
 //!
 //! v4 起正文不进快照：全文库由 tantivy 持久化（见 fts.rs），快照只保存
-//! 名称/目录/外部条目，体积 KB 级。旧 Go 版快照（v3，gob+gzip）与
+//! 名称/目录/外部条目。旧 Go 版快照（v3，gob+gzip）与
 //! 旧 bleve 全文目录对本实现而言均为"无法解析"：加载静默放弃，退回
 //! 全量首次建索引；全文目录损坏走 open_or_create 的"删除重建"路径 ——
 //! 从 alpha19（Go）升级到 alpha20（Rust）后首次启动自动全量重建。
@@ -15,14 +15,13 @@
 //! - 快照保存与下一次扫描互斥（save_wg 串行化），避免读到半新半旧状态；
 //! - 加载失败（文件损坏/版本不符）静默放弃，由全量扫描兜底。
 
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::nameindex::{NameIndex, NameRecord};
+use crate::nameindex::{NameIndex, NameRecord, SnapshotRows};
 
 /// 快照格式版本（v4：Rust 版 JSON 格式首发；Go v3 的 gob 格式无法解析
 /// 即静默放弃恢复，与"损坏快照"同一降级路径）。
@@ -33,17 +32,17 @@ pub type NameRec = NameRecord;
 
 /// 快照文件结构（JSON）。
 #[derive(Debug, Serialize, Deserialize)]
-struct Snapshot {
+struct Snapshot<T = Vec<NameRec>> {
     version: i64,
     saved_at: i64,
     #[serde(default)]
-    names: Vec<NameRec>,
+    names: T,
     #[serde(default)]
-    dirs: Vec<NameRec>,
+    dirs: T,
     #[serde(default)]
-    ext_names: Vec<NameRec>,
+    ext_names: T,
     #[serde(default)]
-    ext_dirs: Vec<NameRec>,
+    ext_dirs: T,
 }
 
 /// 快照文件最终路径；临时文件为其加 .tmp 后缀（Go 同款）。
@@ -64,6 +63,17 @@ pub fn save_snapshot(
     ext_names: &[NameRec],
     ext_dirs: &[NameRec],
 ) -> crate::error::EngineResult<()> {
+    write_snapshot(data_dir, [names, dirs, ext_names, ext_dirs])
+}
+
+pub fn save_indexes(data_dir: &str, indexes: [&NameIndex; 4]) -> crate::error::EngineResult<()> {
+    write_snapshot(data_dir, indexes.map(SnapshotRows))
+}
+
+fn write_snapshot<T: Serialize>(
+    data_dir: &str,
+    [names, dirs, ext_names, ext_dirs]: [T; 4],
+) -> crate::error::EngineResult<()> {
     if data_dir.is_empty() {
         return Err(crate::error::EngineError::new(
             "core: 未设置数据目录，无法保存索引",
@@ -75,29 +85,24 @@ pub fn save_snapshot(
     let snap = Snapshot {
         version: SNAPSHOT_VERSION,
         saved_at: crate::types::now_millis(),
-        names: names.to_vec(),
-        dirs: dirs.to_vec(),
-        ext_names: ext_names.to_vec(),
-        ext_dirs: ext_dirs.to_vec(),
+        names,
+        dirs,
+        ext_names,
+        ext_dirs,
     };
-    let json = serde_json::to_vec(&snap)
-        .map_err(|e| crate::error::EngineError::new(format!("core: 快照编码失败: {e}")))?;
-
-    let compressed: Vec<u8> = {
-        let mut enc = flate2::write::GzEncoder::new(
-            Vec::with_capacity(json.len() / 2),
-            flate2::Compression::fast(),
-        );
-        enc.write_all(&json)
-            .map_err(|e| crate::error::EngineError::new(format!("core: 快照压缩失败: {e}")))?;
-        enc.finish()
-            .map_err(|e| crate::error::EngineError::new(format!("core: 快照压缩失败: {e}")))?
-    };
-
     let final_path = snapshot_path(data_dir);
     let tmp_path = format!("{final_path}.tmp");
-    std::fs::write(&tmp_path, compressed)
-        .map_err(|e| crate::error::EngineError::new(format!("core: 快照写入失败: {e}")))?;
+    // 缓冲在压缩器之前，合并 serde 的细碎写入。只有尾部 CRC 和全部字节
+    // 写入成功才发布；不依赖 BufWriter::drop（会吞掉写入错误）。
+    let write = || -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp_path)?;
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut out = BufWriter::with_capacity(128 << 10, gz);
+        serde_json::to_writer(&mut out, &snap)?;
+        out.into_inner().map_err(|e| e.into_error())?.finish()?;
+        Ok(())
+    };
+    write().map_err(|e| crate::error::EngineError::new(format!("core: 快照写入失败: {e}")))?;
     std::fs::rename(&tmp_path, &final_path)
         .map_err(|e| crate::error::EngineError::new(format!("core: 快照重命名失败: {e}")))?;
     Ok(())
@@ -109,10 +114,10 @@ pub fn restore_snapshot(data_dir: &str, targets: &[&NameIndex]) {
     if data_dir.is_empty() {
         return;
     }
-    let Ok(data) = std::fs::read(snapshot_path(data_dir)) else {
+    let Ok(data) = std::fs::File::open(snapshot_path(data_dir)) else {
         return; // 无快照：首次使用
     };
-    let mut gz = flate2::read::GzDecoder::new(&data[..]);
+    let mut gz = flate2::bufread::GzDecoder::new(BufReader::with_capacity(128 << 10, data));
     let mut json = Vec::new();
     if gz.read_to_end(&mut json).is_err() {
         return; // 非 gzip 格式（旧 Go 快照）：放弃恢复
@@ -121,6 +126,7 @@ pub fn restore_snapshot(data_dir: &str, targets: &[&NameIndex]) {
         Ok(s) => s,
         Err(_) => return, // 损坏（或旧 gob 格式）：放弃恢复
     };
+    drop(json);
     if snap.version != SNAPSHOT_VERSION {
         return; // 版本不符：放弃恢复
     }
@@ -140,7 +146,7 @@ pub fn restore_snapshot(data_dir: &str, targets: &[&NameIndex]) {
 /// 避免"保存的是扫描进行到一半的状态"。
 #[derive(Default)]
 pub struct SaveGate {
-    busy: AtomicBool,
+    writer: Mutex<()>,   // 同一引擎的多次异步保存不可并发覆盖同一临时文件
     state: Mutex<usize>, // 在飞落盘任务数
     idle: Condvar,
 }
@@ -155,7 +161,6 @@ impl SaveGate {
         if let Ok(mut n) = self.state.lock() {
             *n += 1;
         }
-        self.busy.store(true, Ordering::Release);
     }
 
     /// 落盘任务收尾（Go saveWG.Done() 同款）。
@@ -206,15 +211,23 @@ pub fn spawn_save_lazy<F>(gate: Arc<SaveGate>, data_dir: String, export: F)
 where
     F: FnOnce() -> (Vec<NameRec>, Vec<NameRec>, Vec<NameRec>, Vec<NameRec>) + Send + 'static,
 {
+    spawn_write(gate, move || {
+        let (names, dirs, ext_names, ext_dirs) = export();
+        let _ = save_snapshot(&data_dir, &names, &dirs, &ext_names, &ext_dirs);
+    });
+}
+
+pub(crate) fn spawn_write(gate: Arc<SaveGate>, write: impl FnOnce() + Send + 'static) {
     gate.begin();
     let gate_in_thread = Arc::clone(&gate);
     let spawned = std::thread::Builder::new()
         .name("anything-snapshot".to_string())
         .spawn(move || {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (names, dirs, ext_names, ext_dirs) = export();
-                let _ = save_snapshot(&data_dir, &names, &dirs, &ext_names, &ext_dirs);
-            }));
+            let _writer = gate_in_thread
+                .writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
             gate_in_thread.end();
         });
     if spawned.is_err() {
@@ -227,6 +240,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn streamed_snapshot_roundtrips_and_rejects_a_truncated_footer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let files = NameIndex::new("file");
+        let empty = NameIndex::new("folder");
+        files.add_named("content://docs/42", "中文\"名.pdf", 123, 456);
+        for n in 0..5000 {
+            files.add(&format!("/photos/IMG_{n}.jpg"), n, n);
+        }
+        save_indexes(dir, [&files, &empty, &empty, &empty]).unwrap();
+        let restored = NameIndex::new("file");
+        restore_snapshot(dir, &[&restored, &empty, &empty, &empty]);
+        assert_eq!(restored.count(), 5001);
+        assert_eq!(restored.search("中文", 1)[0].name, "中文\"名.pdf");
+        let data = std::fs::read(snapshot_path(dir)).unwrap();
+        std::fs::write(snapshot_path(dir), &data[..data.len() - 5]).unwrap();
+        restored.reset();
+        restore_snapshot(dir, &[&restored, &empty, &empty, &empty]);
+        assert_eq!(restored.count(), 0);
+    }
 
     #[test]
     fn save_restore_roundtrip() {
@@ -298,6 +334,7 @@ mod tests {
             saved_at: 1,
             names: vec![NameRecord {
                 path: "/a".into(),
+                display: None,
                 size: 1,
                 mtime: 1,
             }],

@@ -38,7 +38,6 @@ fn make_tree(root: &Path, files: usize, docs: usize) {
     let body = "这是一段用于索引基准测试的中文正文内容，包含文件管理、 \
                 全文检索、增量扫描等关键词，重复重复重复以便统计词条频率。"
         .repeat(12);
-    let docx_body_len = body.len();
 
     let mut made_docs = 0usize;
     for i in 0..files {
@@ -82,7 +81,6 @@ fn make_tree(root: &Path, files: usize, docs: usize) {
         };
         std::fs::write(dir.join(name), &bytes).unwrap();
     }
-    let _ = docx_body_len;
 }
 
 /// 纯遍历（无索引副作用）：walk 成本基线。
@@ -166,25 +164,34 @@ fn bench_scan_pipeline() {
     println!("  stats: {}", eng.stats_json());
 
     println!("== ⑤ 增量扫描 · 50 个文件变更");
-    for i in 0..50 {
+    let mut changed = 0;
+    for i in 0..files {
         let dir = root
-            .join(format!("mdir_{}", i * 7 / 30))
+            .join(format!("mdir_{}", i / 30))
             .join(format!("sub_{}", i % 5));
-        std::fs::write(
-            dir.join(format!("笔记_{}.txt", i * 7)),
-            "变更后的新内容：性能基准增量写入测试。".repeat(20),
-        )
-        .unwrap();
+        let path = dir.join(format!("笔记_{i}.txt"));
+        if !path.is_file() {
+            continue;
+        }
+        std::fs::write(path, "变更后的新内容：性能基准增量写入测试。".repeat(20)).unwrap();
+        changed += 1;
+        if changed == 50 {
+            break;
+        }
     }
     let d = scan(&eng, &roots, "incremental");
     println!("  [inc-50] {:>7.1?}", d.as_secs_f64() * 1000.0);
     println!("  stats: {}", eng.stats_json());
 
     println!("== ⑥ 引擎重启（快照恢复 + tantivy 重开）");
-    drop(eng);
+    let stats: anything::types::Stats = serde_json::from_str(&eng.stats_json()).unwrap();
+    assert_eq!((stats.added, stats.updated, stats.removed), (0, changed, 0));
+    eng.close(); // 等待异步快照与 tantivy 关闭，不能只 drop 一个 Arc。
     let t = Instant::now();
     let eng2 = EngineImpl::new(4, data.to_str().unwrap()).unwrap();
     println!("  [restore] {:>6.1?}", t.elapsed().as_secs_f64() * 1000.0);
+    let restored: anything::types::Stats = serde_json::from_str(&eng2.stats_json()).unwrap();
+    assert_eq!(restored.indexed, files as i64);
 
     println!("== ⑦ 搜索（名称 + 全文混合查询）");
     for q in ["笔记", "报告", "全文检索", "不存在的词xyz"] {
@@ -196,10 +203,74 @@ fn bench_scan_pipeline() {
         );
     }
 
-    println!("== ⑧ 落盘（等待异步快照写完再退出，避免测到半程）");
+    println!("== ⑧ 恢复后的零变化增量扫描");
     let d = scan(&eng2, &roots, "incremental");
-    println!(
-        "  [inc-final] {:>6.1?}（含收尾后快照异步落盘竞窗口）",
-        d.as_secs_f64() * 1000.0
-    );
+    println!("  [inc-final] {:>6.1?}", d.as_secs_f64() * 1000.0);
+    eng2.close();
+}
+
+/// 单独的进程分别测保存与恢复，避免 VmHWM 累计到下一阶段。
+#[test]
+#[ignore = "manual snapshot memory benchmark"]
+fn bench_snapshot() {
+    use anything::{nameindex::NameIndex, persist};
+    let Ok(dir) = std::env::var("AM_BENCH_SNAPSHOT_DIR") else {
+        let tmp = tempfile::tempdir().unwrap();
+        for phase in ["save", "restore"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "bench_snapshot", "--nocapture"])
+                .env("AM_BENCH_SNAPSHOT_DIR", tmp.path())
+                .env("AM_BENCH_PHASE", phase)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        return;
+    };
+    let count = env_or("BENCH_NAMES", 500_000);
+    let phase = std::env::var("AM_BENCH_PHASE").unwrap();
+    let index = NameIndex::new("file");
+    if phase == "save" {
+        for n in 0..count {
+            index.add(
+                &format!("/storage/emulated/0/DCIM/{}/IMG_{n:06}.jpg", n % 97),
+                n as i64,
+                1_700_000_000 + n as i64,
+            );
+        }
+    }
+    let start = Instant::now();
+    if phase == "save" {
+        persist::save_indexes(
+            &dir,
+            [
+                &index,
+                &NameIndex::new("folder"),
+                &NameIndex::new("file"),
+                &NameIndex::new("folder"),
+            ],
+        )
+        .unwrap();
+    } else {
+        persist::restore_snapshot(
+            &dir,
+            &[
+                &index,
+                &NameIndex::new("folder"),
+                &NameIndex::new("file"),
+                &NameIndex::new("folder"),
+            ],
+        );
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(index.count(), count as i64);
+    let size = std::fs::metadata(persist::snapshot_path(&dir))
+        .unwrap()
+        .len();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let peak = status
+        .lines()
+        .find(|s| s.starts_with("VmHWM:"))
+        .unwrap_or("RSS unavailable");
+    println!("snapshot {phase} count={count} elapsed={elapsed:?} bytes={size} {peak}");
 }

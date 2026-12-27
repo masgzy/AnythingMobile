@@ -4,11 +4,15 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.ServiceConnection
+import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -66,7 +70,7 @@ object ShizukuAccess {
     private const val USER_SERVICE_API_MIN = 10
 
     /** 用户服务实现版本：类实现变更时 +1，服务端会重启旧服务。 */
-    private const val USER_SERVICE_VERSION = 1
+    private const val USER_SERVICE_VERSION = 2
 
     @Volatile
     private var initialized = false
@@ -179,7 +183,7 @@ object ShizukuAccess {
         null
     }
 
-    // ---- 对外能力：枚举 / 导出 ----
+    // ---- 对外能力：枚举 / 导出 / 删除 ----
 
     /**
      * 枚举 [path] 树下的文件/目录名清单。
@@ -188,6 +192,7 @@ object ShizukuAccess {
      */
     suspend fun listTree(path: String, type: String): List<String>? =
         withContext(Dispatchers.IO) {
+            if (type != "d" && type != "f") return@withContext null
             val svc = awaitService() ?: return@withContext null
             val cacheDir = File(appContext?.cacheDir, "shizuku").apply { mkdirs() }
             val tmp = runCatching {
@@ -206,13 +211,30 @@ object ShizukuAccess {
                     } finally {
                         runCatching { pfd.close() }
                     }
-                    if (code == 0) tmp.readLines() else {
+                    if (code == 0) tmp.inputStream().use { AndroidDataFiles.readListing(it, path) } else {
                         Log.w("ShizukuAccess", "find -type $type exit=$code")
                         null
                     }
                 }
             }.getOrNull().also { tmp.delete() }
         }
+
+    /** 仅供已确认的单文件操作。绑定前后均检查授权，结果未知时不重放、不降级。 */
+    suspend fun deleteDataFile(path: String): Boolean = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < 26 ||
+            !AndroidDataFiles.validFile(path, Process.myUid() / AndroidDataFiles.UIDS_PER_USER)
+        ) return@withContext false
+        refresh()
+        if (!ready) return@withContext false
+        val server = Shizuku.getBinder() ?: return@withContext false
+        val svc = awaitService() ?: return@withContext false
+        refresh()
+        currentCoroutineContext().ensureActive()
+        runCatching {
+            ready && Shizuku.getBinder() === server && server.pingBinder() &&
+                svc.asBinder() === serviceBinder && svc.asBinder().pingBinder() && svc.deleteDataFile(path)
+        }.getOrDefault(false)
+    }
 
     /**
      * 经特权进程把 [src]（应用进程不可直接读的路径）复制为缓存副本。

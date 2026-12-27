@@ -71,11 +71,19 @@ cargo ndk -o "$OUTPUT_DIR" \
 
 echo
 echo "✅ 生成完成:"
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+  printf '### Rust 引擎 · libanything.so（打包前）\n\n| ABI | 字节 | MiB |\n|:---|---:|---:|\n' >> "$GITHUB_STEP_SUMMARY"
+fi
 for abi in "${ABIS[@]}"; do
   so="$OUTPUT_DIR/$abi/libanything.so"
   [ -f "$so" ] || { echo "   缺失: $so"; exit 1; }
-  SIZE=$(du -h "$so" | cut -f1)
-  echo "   $so ($SIZE)"
+  # du 报文件系统分配块，不是库的实际字节数。
+  bytes=$(wc -c < "$so" | tr -d '[:space:]')
+  mib=$(LC_ALL=C awk -v n="$bytes" 'BEGIN { printf "%.2f", n / 1048576 }')
+  echo "   $so ($bytes B / $mib MiB)"
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    printf '| %s | %s | %s |\n' "$abi" "$bytes" "$mib" >> "$GITHUB_STEP_SUMMARY"
+  fi
 done
 
 echo

@@ -18,7 +18,7 @@
 //! 查询层三阶段（Go `ftsquery.go` 精确移植）：
 //! 1. bigram/unigram 倒排收敛候选集（AND 语义：任一词无候选即整体空）；
 //! 2. jieba 整词命中频次（词边界加权，score = bigram 频次 + 4×整词频次）；
-//! 3. 存储文本精确校验 + 摘要（按预评分降序消费，凑满预算提前收工）。
+//! 3. 先按路径过滤、全局排序，再依次校验正文；仅为当前页生成摘要。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,11 @@ use tantivy::tokenizer::RawTokenizer;
 use tantivy::{DocAddress, DocSet, Index, IndexReader, IndexWriter, TantivyDocument, Term};
 
 use crate::error::{EngineError, EngineResult};
+use crate::nameindex::NameIndex;
+use crate::query::HitFilter;
+use crate::search_page::{PageRequest, PageResult, SortItem, SortKey};
 use crate::segment::{CjkBigramTokenizer, JiebaTokenizer};
+use crate::textutil::base_name;
 use crate::types::FileHit;
 
 /// 单文档入库文本上限（1MB，超出按 rune 截断；Go `maxFTSText` 同款）。
@@ -45,10 +49,30 @@ const WRITER_HEAP_BYTES: usize = 24 << 20;
 
 /// 存储文本命中的候选（排序 + 验证条目）。
 struct OrderItem {
-    seg: u32,
-    doc: u32,
+    addr: DocAddress,
     score: i64,
     path: String,
+    display: Option<Box<str>>,
+    size: i64,
+    mtime: i64,
+}
+
+impl OrderItem {
+    fn name(&self) -> &str {
+        self.display
+            .as_deref()
+            .unwrap_or_else(|| base_name(&self.path))
+    }
+
+    fn sort_item(&self) -> SortItem<'_> {
+        SortItem {
+            name: self.name(),
+            path: &self.path,
+            size: self.size,
+            mtime: self.mtime,
+            folder: false,
+        }
+    }
 }
 
 /// 可替换的索引核心（Reset 整体重建时被换出；Arc 保活读端安全过渡）。
@@ -310,6 +334,15 @@ impl ContentStore {
         victims.len()
     }
 
+    /// 文件清理后直接与名称索引对照，不再为全部文件另存一份路径集合。
+    pub(crate) fn remove_missing(&self, names: &NameIndex) {
+        let Some(core) = self.core() else {
+            return;
+        };
+        let missing = names.missing_paths(&core.id_set.read().unwrap());
+        self.remove_batch(&missing);
+    }
+
     /// 仅保留 seen 中的文档，其余移除；返回被移除的路径数。
     pub fn remove_except(&self, seen: &HashSet<String>) -> usize {
         let core = match self.core() {
@@ -415,8 +448,22 @@ impl ContentStore {
             let Ok(mut stream) = inv.terms().stream() else {
                 continue;
             };
-            while stream.advance() {
-                if let Ok(s) = std::str::from_utf8(stream.key()) {
+            while let Some((key, info)) = stream.next() {
+                // 未合并段的词典仍含已删除的路径。不能误判为已有正文而跳过补解析。
+                if seg.num_deleted_docs() != 0 {
+                    let Ok(mut postings) =
+                        inv.read_postings_from_terminfo(info, IndexRecordOption::Basic)
+                    else {
+                        continue;
+                    };
+                    while postings.doc() != tantivy::TERMINATED && seg.is_deleted(postings.doc()) {
+                        postings.advance();
+                    }
+                    if postings.doc() == tantivy::TERMINATED {
+                        continue;
+                    }
+                }
+                if let Ok(s) = std::str::from_utf8(key) {
                     set.insert(s.to_string());
                 }
             }
@@ -431,21 +478,65 @@ impl ContentStore {
     ///
     /// 性能模型（Go alpha16 同款）：
     /// - ≤2 rune 词的候选集即精确命中：unigram/bigram 倒排命中 ⟺ 该词是
-    ///   归一化文本的精确子串，total 恒精确；验证阶段只为取摘要与词边界
-    ///   加分，只对前 verify_cap 个候选读取存储正文；
+    ///   归一化文本的精确子串，total 恒精确；验证阶段只为取摘要，
+    ///   只对前 verify_cap 个候选读取存储正文；
     /// - ≥3 rune 词存在跨 bigram 假阳性，需逐文档读正文校验：候选数
     ///   超预算时按预评分降序验证、凑满即停，total 为已验证数（下界）。
     pub fn search_all(&self, q: &str, verify_cap: usize) -> (Vec<FileHit>, usize) {
+        self.search_filtered(q, verify_cap, &HitFilter::default(), None)
+    }
+
+    /// 旧接口的验证预算只计算过滤后的真实命中，不预读下一条。
+    pub fn search_filtered(
+        &self,
+        q: &str,
+        verify_cap: usize,
+        filter: &HitFilter,
+        names: Option<&NameIndex>,
+    ) -> (Vec<FileHit>, usize) {
+        let limit = if verify_cap == 0 {
+            usize::MAX
+        } else {
+            verify_cap
+        };
+        let result = self.search_impl(q, filter, 0, limit, None, names);
+        (result.hits, result.total)
+    }
+
+    /// 过滤和排序均作用于全体候选，offset 只跳过已经确认的命中。
+    pub fn search_page(
+        &self,
+        q: &str,
+        request: &PageRequest,
+        filter: &HitFilter,
+        names: &NameIndex,
+    ) -> PageResult {
+        self.search_impl(
+            q,
+            filter,
+            request.offset,
+            request.limit,
+            Some(request),
+            Some(names),
+        )
+    }
+
+    fn search_impl(
+        &self,
+        q: &str,
+        filter: &HitFilter,
+        offset: usize,
+        limit: usize,
+        page: Option<&PageRequest>,
+        names: Option<&NameIndex>,
+    ) -> PageResult {
         let Some(core) = self.core() else {
-            return (Vec::new(), 0);
+            return PageResult::default();
         };
         let ql = crate::textutil::lower_simple(&crate::textutil::normalize_for_store(q.trim()));
-        if ql.is_empty() {
-            return (Vec::new(), 0);
-        }
         let terms: Vec<&str> = ql.split_whitespace().collect();
         if terms.is_empty() {
-            return (Vec::new(), 0);
+            return PageResult::default();
         }
 
         let searcher = core.reader.searcher();
@@ -456,140 +547,118 @@ impl ContentStore {
         for term in &terms {
             let next = candidates_for_term(&searcher, core.f_big, term);
             if next.is_empty() {
-                return (Vec::new(), 0); // 任一词无候选 => AND 不可能命中
+                return PageResult::default(); // 任一词无候选 => AND 不可能命中
             }
             if cand.is_empty() {
                 cand = next;
                 continue;
             }
-            let keys: Vec<(u32, u32)> = cand.keys().copied().collect();
-            for k in keys {
-                match next.get(&k) {
-                    Some(nf) => {
-                        let f = cand[&k];
-                        cand.insert(k, f + nf);
-                    }
-                    None => {
-                        cand.remove(&k);
-                    }
-                }
-            }
-            if cand.is_empty() {
-                return (Vec::new(), 0);
-            }
-        }
-
-        // ---- 第二阶段：jieba 整词命中频次（词边界加权）----
-        let word_freq = word_frequencies(&searcher, core.f_words, &ql);
-
-        // ---- 预评分排序：score = bigram 频次 + 4×整词频次（Go 同款）。
-        // 与验证后的最终评分一致，该序即最终序；提前终止按此序消费。----
-        let candidate_exact = terms.iter().all(|t| t.chars().count() <= 2);
-        let mut order: Vec<OrderItem> = Vec::with_capacity(cand.len());
-        for (key, freq) in &cand {
-            let doc_addr = DocAddress {
-                segment_ord: key.0,
-                doc_id: key.1,
-            };
-            let path = match searcher.doc::<TantivyDocument>(doc_addr) {
-                Ok(d) => d
-                    .get_first(core.f_path)
-                    .and_then(|v| v.as_str().map(|s| s.to_string())),
-                Err(_) => None,
-            };
-            let Some(path) = path else { continue };
-            let score = freq + word_freq.get(key).copied().unwrap_or(0) * WORD_BONUS_SCORE;
-            order.push(OrderItem {
-                seg: key.0,
-                doc: key.1,
-                score,
-                path,
+            cand.retain(|k, freq| {
+                let Some(nf) = next.get(k) else { return false };
+                *freq += nf;
+                true
             });
+            if cand.is_empty() {
+                return PageResult::default();
+            }
         }
+
+        // ---- 第二阶段：先按路径过滤，按最终顺序排列候选 ----
+        let mut order = resolve_paths(&searcher, core.f_path, cand);
+        if let Some(names) = names {
+            names.visit_metadata(
+                &mut order,
+                |it| &it.path,
+                |it, name, size, mtime| {
+                    if name != base_name(&it.path) {
+                        it.display = Some(name.into());
+                    }
+                    it.size = size;
+                    it.mtime = mtime;
+                },
+            );
+        }
+        order.retain(|it| filter.matches(&it.path, it.name(), false));
         if order.is_empty() {
-            return (Vec::new(), 0);
+            return PageResult::default();
         }
-        order.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-
-        // ---- 验证预算：候选数不超预算 => 全量验证（total 精确）；
-        // 超预算 => 只验证预评分最高的前 verify_cap 个 ----
-        let verify_cap = if verify_cap > 0 && verify_cap < order.len() {
-            verify_cap
-        } else {
-            order.len()
+        let exact = terms.iter().all(|t| t.chars().count() <= 2);
+        let custom = page.filter(|req| req.sort != SortKey::Original);
+        if custom.is_none() {
+            // 原相关性：bigram 频次 + 4×jieba 整词频次，同分按路径升序。
+            let word_freq = word_frequencies(&searcher, core.f_words, &ql);
+            for it in &mut order {
+                let key = (it.addr.segment_ord, it.addr.doc_id);
+                it.score += word_freq.get(&key).copied().unwrap_or(0) * WORD_BONUS_SCORE;
+            }
+        }
+        let cmp = |a: &OrderItem, b: &OrderItem| match custom {
+            Some(request) => request.compare(a.sort_item(), b.sort_item()),
+            None => b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)),
         };
+        if exact {
+            crate::search_page::select_page(&mut order, offset, limit, cmp);
+        } else {
+            // 尚有假阳性，无法按候选数切页。
+            order.sort_unstable_by(cmp);
+        }
 
-        // ---- 第三阶段：存储文本精确校验 + 摘要（按预评分降序消费，
-        // 凑满即提前收工；score 不因验证改变，该序即最终序）----
-        let mut results: Vec<(FileHit, i64, String)> = Vec::new();
-        for it in &order {
-            if results.len() >= verify_cap {
-                break;
-            }
-            let doc_addr = DocAddress {
-                segment_ord: it.seg,
-                doc_id: it.doc,
+        // ---- 第三阶段：短词可直接跳到当前页；长词多验证一个真实命中，
+        // 以区分还有下一页和尾部仅剩跨 bigram 假阳性的情况。----
+        let count = order.len();
+        let end = offset.saturating_add(limit);
+        let budget = if !exact && page.is_some() {
+            end.saturating_add(1)
+        } else {
+            end
+        };
+        let mut total = if exact { offset.min(count) } else { 0 };
+        let mut remaining = order
+            .into_iter()
+            .skip(total)
+            .take(if exact { limit } else { count });
+        let mut hits = Vec::new();
+        while total < budget
+            && let Some(it) = remaining.next()
+        {
+            let Ok(doc) = searcher.doc::<TantivyDocument>(it.addr) else {
+                continue;
             };
-            let text = match searcher.doc::<TantivyDocument>(doc_addr) {
-                Ok(d) => d
-                    .get_first(core.f_text)
-                    .and_then(|v| v.as_str().map(String::from)),
-                Err(_) => None,
+            let Some(text) = doc.get_first(core.f_text).and_then(|v| v.as_str()) else {
+                continue;
             };
-            let Some(text) = text else { continue };
-            let tl = crate::textutil::lower_simple(&text);
-            let mut first_off: isize = -1;
-            let mut verified = true;
-            for term in &terms {
-                let off = find_substring(&tl, term);
-                match off {
-                    Some(off) => {
-                        if first_off < 0 {
-                            first_off = off as isize;
-                        }
-                    }
-                    None => {
-                        verified = false;
-                        break;
-                    }
-                }
-            }
-            if !verified {
+            let tl = crate::textutil::lower_simple(text);
+            let Some(first_off) = tl.find(terms[0]) else {
+                continue;
+            };
+            if !exact && !terms[1..].iter().all(|term| tl.contains(*term)) {
                 continue;
             }
-            // 大小写转换改变字节长度（土耳其 İ 类）：偏移映射不到原文，
-            // 退化为对小写文本取摘要（Go 同款）
-            let src = if tl.len() != text.len() {
-                tl.clone()
-            } else {
-                text.clone()
-            };
-            let snippet = snippet(&src, first_off.max(0) as usize, terms[0].len());
-            results.push((
-                FileHit {
-                    path: it.path.clone(),
-                    name: crate::textutil::base_name(&it.path).to_string(),
-                    size: 0,
-                    mtime: 0,
-                    matched: "content".to_string(),
-                    kind: "file".to_string(),
-                    snippet,
-                },
-                it.score,
-                it.path.clone(),
-            ));
+            total += 1;
+            if total <= offset || total > end {
+                continue;
+            }
+            // 小写映射改变字节长度时，偏移只能用于小写正文（如土耳其 İ）。
+            let src = if tl.len() == text.len() { text } else { &tl };
+            hits.push(FileHit {
+                name: it.name().to_string(),
+                path: it.path,
+                size: it.size,
+                mtime: it.mtime,
+                matched: "content".to_string(),
+                kind: "file".to_string(),
+                snippet: snippet(src, first_off, terms[0].len()),
+            });
         }
-
-        let total = if candidate_exact {
-            order.len()
-        } else {
-            results.len()
-        };
-
-        results.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-        results.truncate(verify_cap);
-        let hits = results.into_iter().map(|(h, _, _)| h).collect();
-        (hits, total)
+        if exact {
+            total = count;
+        }
+        PageResult {
+            hits,
+            total,
+            total_exact: exact || remaining.len() == 0,
+            has_more: total > end,
+        }
     }
 }
 
@@ -658,6 +727,65 @@ fn build_schema() -> (
     (schema, f_path, f_big, f_words, f_text)
 }
 
+/// 宽泛查询从 raw_path 词典反查文档，避免为了取路径解压全部候选的正文。
+/// 候选稀疏时不遍历整库；词典未覆盖的路径也按文档地址回退。
+fn resolve_paths(
+    searcher: &tantivy::Searcher,
+    field: tantivy::schema::Field,
+    mut cand: HashMap<(u32, u32), i64>,
+) -> Vec<OrderItem> {
+    let mut order = Vec::new();
+    let mut accept = |addr: DocAddress, score: i64, path: &str| {
+        order.push(OrderItem {
+            display: None,
+            addr,
+            score,
+            path: path.to_string(),
+            size: 0,
+            mtime: 0,
+        });
+    };
+    // 限制扫描放大率：平均每个候选至多遍历约 32 个路径词条。
+    if cand.len() as u64 * 32 >= searcher.num_docs() {
+        'segments: for (seg, reader) in searcher.segment_readers().iter().enumerate() {
+            let Ok(inv) = reader.inverted_index(field) else {
+                continue;
+            };
+            let Ok(mut stream) = inv.terms().stream() else {
+                continue;
+            };
+            while let Some((key, info)) = stream.next() {
+                let Ok(path) = std::str::from_utf8(key) else {
+                    continue;
+                };
+                let Ok(mut docs) = inv.read_postings_from_terminfo(info, IndexRecordOption::Basic)
+                else {
+                    continue;
+                };
+                while docs.doc() != tantivy::TERMINATED {
+                    let id = (seg as u32, docs.doc());
+                    if let Some(score) = cand.remove(&id) {
+                        accept(DocAddress::new(id.0, id.1), score, path);
+                        if cand.is_empty() {
+                            break 'segments;
+                        }
+                    }
+                    docs.advance();
+                }
+            }
+        }
+    }
+    for ((seg, doc), score) in cand {
+        let addr = DocAddress::new(seg, doc);
+        if let Ok(doc) = searcher.doc::<TantivyDocument>(addr)
+            && let Some(path) = doc.get_first(field).and_then(|v| v.as_str())
+        {
+            accept(addr, score, path);
+        }
+    }
+    order
+}
+
 /// 单个词的候选集：unigram 直查或 bigram 交集（Go `candidatesForTerm` 同款）。
 fn candidates_for_term(
     searcher: &tantivy::Searcher,
@@ -682,18 +810,13 @@ fn candidates_for_term(
             out = next;
             continue;
         }
-        let keys: Vec<(u32, u32)> = out.keys().copied().collect();
-        for k in keys {
-            match next.get(&k) {
-                Some(nf) => {
-                    let f = out[&k];
-                    out.insert(k, f + nf);
-                }
-                None => {
-                    out.remove(&k);
-                }
-            }
-        }
+        out.retain(|key, freq| {
+            let Some(nf) = next.get(key) else {
+                return false;
+            };
+            *freq += nf;
+            true
+        });
         if out.is_empty() {
             return HashMap::new();
         }
@@ -720,8 +843,10 @@ fn collect_postings(
         // 先 advance() 会跳过它 —— 正确模式是 doc() → 处理 → advance()。
         let mut doc = postings.doc();
         while doc != tantivy::TERMINATED {
-            let freq = postings.term_freq() as i64;
-            out.insert((seg_ord as u32, doc), freq);
+            // 直接遍历倒排不会自动排除已删除文档，不能让旧版本占据分页名额。
+            if !seg.is_deleted(doc) {
+                out.insert((seg_ord as u32, doc), postings.term_freq() as i64);
+            }
             doc = postings.advance();
         }
     }
@@ -783,11 +908,6 @@ pub fn snippet(text: &str, idx: usize, q_len: usize) -> String {
         s.push('…');
     }
     s
-}
-
-/// Go `strings.Index` 等价：子串查找（字节偏移）。
-fn find_substring(haystack: &str, needle: &str) -> Option<usize> {
-    haystack.find(needle)
 }
 
 /// 供引擎层复用的搜索入口包装（Go Engine 直接调 content.searchAll）。
@@ -920,11 +1040,17 @@ mod tests {
         let text = "持久化验证正文：全球唯一标识符";
         {
             let s = ContentStore::new(dir.to_str().unwrap());
-            s.add("/x/persist.txt", text).unwrap();
+            s.add_batch(&[
+                ("/x/persist.txt".into(), text.into()),
+                ("/x/deleted.txt".into(), "已删除的内容".into()),
+            ]);
+            assert!(s.remove("/x/deleted.txt"));
         }
         // 重新打开：id_set 与全文均可恢复
         let s2 = ContentStore::new(dir.to_str().unwrap());
         assert!(!s2.is_broken());
+        assert!(!s2.has("/x/deleted.txt"));
+        assert_eq!(s2.count(), 1);
         assert!(s2.has("/x/persist.txt"), "重开后 id_set 应从索引重建");
         let (hits, total) = s2.search_all("唯一标识符", 0);
         assert_eq!(total, 1);
@@ -962,6 +1088,110 @@ mod tests {
         // ≤2 rune 短词：候选集即精确命中，total 不受 cap 影响
         let (_, total_short) = s.search_all("公共", 5);
         assert_eq!(total_short, 30, "短词 total 恒精确");
+    }
+
+    fn request(offset: usize, limit: usize, sort: SortKey) -> PageRequest {
+        PageRequest {
+            query: String::new(),
+            tab: crate::search_page::Tab::Content,
+            offset,
+            limit,
+            sort,
+            descending: false,
+            extensions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn short_terms_filter_before_cap_and_page_in_relevance_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let names = NameIndex::new("file");
+        names.add("/keep/a.txt", 55, 66);
+        s.add_batch(&[
+            ("/other/top.txt".into(), "合同".repeat(12)),
+            ("/keep/top.mp4".into(), "合同".repeat(10)),
+            ("/keep/z.txt".into(), "合同".repeat(5)),
+            ("/keep/b.txt".into(), "合同".into()),
+            ("/keep/a.txt".into(), "合同".into()),
+        ]);
+        let filter = HitFilter::new(&crate::query::parse_query("dir:keep type:doc"), &[]);
+        let (hits, total) = s.search_filtered("合同", 1, &filter, Some(&names));
+        assert_eq!((hits.len(), total), (1, 3));
+        assert_eq!(hits[0].path, "/keep/z.txt");
+
+        let req = request(1, 1, SortKey::Original);
+        let page = s.search_page("合同", &req, &filter, &names);
+        assert_eq!(page.total, 3);
+        assert!(page.total_exact && page.has_more);
+        assert_eq!(page.hits.len(), 1);
+        let hit = &page.hits[0];
+        assert_eq!(hit.path, "/keep/a.txt");
+        assert_eq!((hit.size, hit.mtime), (55, 66));
+        assert_eq!(hit.snippet, "合同");
+
+        let req = request(usize::MAX, 1, SortKey::Original);
+        let page = s.search_page("合同", &req, &filter, &names);
+        assert!(page.hits.is_empty() && !page.has_more && page.total_exact);
+        assert_eq!(page.total, 3);
+    }
+
+    #[test]
+    fn long_term_page_counts_verified_matches_in_global_size_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let names = NameIndex::new("file");
+        // ab 和 bc 都命中，但中间隔开的文档不能占据 offset、当前页或预读名额。
+        let docs = ["ab-bc", "abc", "ab-bc", "ABC", "abc", "abc abc", "ab-bc"];
+        let batch: Vec<_> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let path = format!("/d/{i}.txt");
+                names.add(&path, i as i64 + 1, 100 - i as i64);
+                (path, text.to_string())
+            })
+            .collect();
+        s.add_batch(&batch);
+        let filter = HitFilter::default();
+        let mut req = request(1, 1, SortKey::Size);
+        let page = s.search_page("abc", &req, &filter, &names);
+        assert_eq!(page.total, 3);
+        assert!(!page.total_exact && page.has_more);
+        assert_eq!(page.hits.len(), 1);
+        let hit = &page.hits[0];
+        assert_eq!(hit.path, "/d/3.txt");
+        assert_eq!((hit.size, hit.mtime), (4, 97));
+        assert_eq!(hit.snippet, "ABC");
+
+        req.offset = 3;
+        let page = s.search_page("abc", &req, &filter, &names);
+        assert_eq!(page.hits[0].path, "/d/5.txt");
+        assert_eq!(page.total, 4);
+        assert!(page.total_exact && !page.has_more);
+
+        req.offset = 0;
+        req.descending = true;
+        let page = s.search_page("abc", &req, &filter, &names);
+        assert_eq!(page.hits[0].path, "/d/5.txt");
+        req.sort = SortKey::Modified;
+        let page = s.search_page("abc", &req, &filter, &names);
+        assert_eq!(page.hits[0].path, "/d/1.txt");
+    }
+
+    #[test]
+    fn sparse_candidates_and_deletions_in_a_live_segment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let mut batch: Vec<_> = (0..40)
+            .map(|i| (format!("/d/{i}.txt"), "普通".to_string()))
+            .collect();
+        batch.push(("/d/unique.txt".into(), "罕见".into()));
+        s.add_batch(&batch);
+        assert_eq!(s.search_all("罕见", 1).0[0].path, "/d/unique.txt");
+        assert!(s.remove("/d/unique.txt"));
+        assert_eq!(s.search_all("罕见", 1).1, 0);
+        assert_eq!(s.search_all("普通", 1).1, 40);
     }
 
     #[test]

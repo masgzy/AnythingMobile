@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -32,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,9 +50,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.masgzy.anything.AppViewModel
 import com.masgzy.anything.StoragePermissions
+import com.masgzy.anything.data.AndroidDataFiles
 import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.ScanPhase
+import com.masgzy.anything.data.SearchCriteria
+import com.masgzy.anything.data.SearchPageState
 import com.masgzy.anything.data.SearchSort
+import com.masgzy.anything.data.SearchTab
 import com.masgzy.anything.data.UiHit
 import com.masgzy.anything.ui.theme.LocalUiMode
 import com.masgzy.anything.ui.theme.uiPalette
@@ -70,17 +76,31 @@ fun SearchScreen(
     val context = LocalContext.current
     val repoState by viewModel.repo.state.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val pagerState = rememberPagerState(pageCount = { 3 })
+    val pagerState = rememberPagerState(pageCount = { SearchTab.entries.size })
 
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     var hasAccess by remember { mutableStateOf(StoragePermissions.hasStorageAccess(context)) }
-    var selected by remember { mutableStateOf(setOf<String>()) }
-    var detailHit by remember { mutableStateOf<UiHit?>(null) }
-    var confirmDelete by remember { mutableStateOf(false) }
 
     // 各页签的类别筛选（与底部筛选圆钮双向同步）
-    var nameFilter by remember { mutableStateOf(FileCategory.ALL) }
-    var officeFilter by remember { mutableStateOf(FileCategory.ALL) }
+    var nameFilter by rememberSaveable { mutableStateOf(FileCategory.ALL) }
+    var officeFilter by rememberSaveable { mutableStateOf(FileCategory.ALL) }
+    val tab = SearchTab.entries[pagerState.currentPage]
+    val filter = when (tab) {
+        SearchTab.NAME -> nameFilter
+        SearchTab.CONTENT -> officeFilter
+        SearchTab.DIR -> FileCategory.ALL
+    }
+    val criteria = SearchCriteria(query, tab, settings.searchSort, filter.exts)
+    val searchState by viewModel.searchPages.state.collectAsStateWithLifecycle()
+    // Pager 会预组合邻页，文件名跳到目录时还会途经正文；只为最终停下的页签发请求。
+    LaunchedEffect(criteria, pagerState.settledPage) {
+        if (pagerState.settledPage == tab.ordinal) viewModel.searchPages.submit(criteria)
+    }
+    val active = searchState?.takeIf { it.criteria == criteria }
+    // 输入、切页、筛选、排序、刷新后，旧结果上的选择与删除确认不再有效。
+    var selected by remember(active) { mutableStateOf(setOf<String>()) }
+    var detailHit by remember(active) { mutableStateOf<UiHit?>(null) }
+    var pendingDelete by remember(active) { mutableStateOf(emptySet<String>()) }
 
     // “所有”负责展开类别，也可一次清除当前筛选。
     var filterExpanded by remember { mutableStateOf(false) }
@@ -157,17 +177,14 @@ fun SearchScreen(
                             count = selected.size,
                             onClose = { selected = emptySet() },
                             onSelectAll = {
-                                selected = repoState.hits.map { it.path }.toSet()
+                                if (inSelectMode) selected = active?.page?.paths.orEmpty()
                             },
-                            onDelete = { confirmDelete = true },
+                            onDelete = { if (inSelectMode) pendingDelete = selected },
                         )
                     } else {
                         SearchTopBar(
                             query = query,
-                            onQueryChange = {
-                                query = it
-                                viewModel.search(it)
-                            },
+                            onQueryChange = { query = it },
                             onOpenSyntaxHelp = onOpenSyntaxHelp,
                         )
                     }
@@ -212,23 +229,15 @@ fun SearchScreen(
                     // 列表可滚动至浮层和底栏后方供玻璃采样，尾部仍可完整滚出。
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
-                            val filter = when (page) {
-                                0 -> nameFilter
-                                1 -> officeFilter
-                                else -> FileCategory.ALL
-                            }
                             HitListPage(
-                                page = page,
-                                hits = repoState.hits,
-                                query = repoState.query,
-                                sort = settings.searchSort,
-                                filter = filter,
+                                tab = SearchTab.entries[page],
+                                state = active?.takeIf { page == tab.ordinal },
+                                query = query,
                                 bottomPadding = barPadding + filterPadding,
-                                realTotal = when (page) {
-                                    0 -> repoState.totalFiles
-                                    1 -> repoState.totalContent
-                                    else -> repoState.totalDirs
+                                onPageChange = { forward ->
+                                    if (active != null) viewModel.searchPages.move(active, forward)
                                 },
+                                onRetry = viewModel.searchPages::refresh,
                                 selected = selected,
                                 onItemClick = { hit ->
                                     if (inSelectMode) {
@@ -243,11 +252,15 @@ fun SearchScreen(
                         if (showResultControls) {
                             FilterPanel(
                                 page = pagerState.currentPage,
-                                current = if (pagerState.currentPage == 0) nameFilter else officeFilter,
+                                current = filter,
                                 expanded = filterExpanded,
                                 onToggleExpand = { filterExpanded = !filterExpanded },
                                 onSelect = { c ->
-                                    if (pagerState.currentPage == 0) nameFilter = c else officeFilter = c
+                                    when (tab) {
+                                        SearchTab.NAME -> nameFilter = c
+                                        SearchTab.CONTENT -> officeFilter = c
+                                        SearchTab.DIR -> Unit
+                                    }
                                 },
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
@@ -290,21 +303,30 @@ fun SearchScreen(
                 detailHit = null
             },
             onDelete = {
-                viewModel.deleteItems(listOf(hit.path))
+                pendingDelete = setOf(hit.path)
                 detailHit = null
             },
             onDismiss = { detailHit = null },
         )
     }
 
-    if (confirmDelete) {
+    if (pendingDelete.isNotEmpty()) {
+        val targets = pendingDelete
+        val protectedCount = targets.count(AndroidDataFiles::isUnderData)
+        val message = buildString {
+            append(if (targets.size == 1) "确认永久删除以下项目？\n${targets.first()}" else "确认永久删除所选 ${targets.size} 项？")
+            if (tab == SearchTab.DIR) append("\n所选目录中的所有文件和子目录也会被删除。")
+            if (protectedCount > 0) append("\n其中 $protectedCount 项位于 Android/data。仅支持通过 Shizuku / Stellar 删除普通文件，可能影响其他应用运行。")
+            append("\n此操作无法撤销。")
+        }
         SearchDeleteDialog(
-            count = selected.size,
-            onDismiss = { confirmDelete = false },
+            message = message,
+            onDismiss = { pendingDelete = emptySet() },
             onDelete = {
-                viewModel.deleteItems(selected.toList())
+                if (pendingDelete != targets) return@SearchDeleteDialog
+                pendingDelete = emptySet()
+                viewModel.deleteItems(active, targets)
                 selected = emptySet()
-                confirmDelete = false
             },
         )
     }
@@ -313,58 +335,49 @@ fun SearchScreen(
 private fun toggleSelect(current: Set<String>, path: String): Set<String> =
     if (path in current) current - path else current + path
 
-/** 单页结果列表。page: 0=文件名 1=office 2=目录。 */
+/** 仅渲染引擎排好序的一页，避免页内二次排序或筛选改变全局顺序和计数。 */
 @Composable
 private fun HitListPage(
-    page: Int,
-    hits: List<UiHit>,
+    tab: SearchTab,
+    state: SearchPageState?,
     query: String,
-    sort: SearchSort,
-    filter: FileCategory,
     bottomPadding: Dp,
-    /** 该页签的真实命中总数（引擎全量统计，不受返回上限影响）。 */
-    realTotal: Long,
+    onPageChange: (Boolean) -> Unit,
+    onRetry: () -> Unit,
     selected: Set<String>,
     onItemClick: (UiHit) -> Unit,
     onItemLongClick: (UiHit) -> Unit,
 ) {
-    val visible = remember(hits, sort, page, filter) {
-        val filtered = when (page) {
-            0 -> hits.filter {
-                it.matched == "name" && !it.isFolder &&
-                    matchesCategory(it.path, filter)
-            }
-            1 -> hits.filter {
-                it.matched == "content" && matchesCategory(it.path, filter)
-            }
-            else -> hits.filter { it.isFolder }
-        }
-        sort.sort(filtered)
-    }
-
+    val resultPage = state?.page
+    val listState = remember(state?.criteria, state?.offset) { LazyListState() }
     val mochi = LocalUiMode.current == DesignStyle.MOCHI
     val inset = if (mochi) 16.dp else 0.dp
     when {
         query.isBlank() -> EmptyHint(
-            if (page == 1) "请输入查找关键字" else "请在上方搜索栏中输入搜索内容",
+            if (tab == SearchTab.CONTENT) "请输入查找关键字" else "请在上方搜索栏中输入搜索内容",
             Modifier.padding(bottom = bottomPadding),
         )
-        visible.isEmpty() -> EmptyHint("未找到匹配结果", Modifier.padding(bottom = bottomPadding))
+        state?.failed == true -> Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), Alignment.Center) {
+            AppTextButton(onClick = onRetry) { AppText("搜索失败，点击重试") }
+        }
+        state == null || resultPage == null -> EmptyHint("正在搜索…", Modifier.padding(bottom = bottomPadding))
+        resultPage.hits.isEmpty() -> EmptyHint("未找到匹配结果", Modifier.padding(bottom = bottomPadding))
         else -> LazyColumn(
             Modifier.fillMaxSize(),
+            state = listState,
             contentPadding = PaddingValues(start = inset, end = inset, bottom = bottomPadding, top = 8.dp),
             verticalArrangement = Arrangement.spacedBy(if (LocalUiMode.current == DesignStyle.MIUIX) 8.dp else 0.dp),
         ) {
-            item(key = "header-$page") {
+            val paged = state.offset > 0 || resultPage.hasMore
+            item(key = "header-$tab") {
                 val displayQuery = if (query.length > 48) query.take(48) + "…" else query
-                val header = when (page) {
-                    0 -> "文件名匹配「$displayQuery」"
-                    1 -> "正文匹配「$displayQuery」"
-                    else -> "目录名匹配「$displayQuery」"
+                val header = when (tab) {
+                    SearchTab.NAME -> "文件名匹配「$displayQuery」"
+                    SearchTab.CONTENT -> "正文匹配「$displayQuery」"
+                    SearchTab.DIR -> "目录名匹配「$displayQuery」"
                 }
-                // 无类别筛选时展示引擎统计的真实命中总数（而非被截断后的返回条数）；
-                // 有筛选时列表只含筛选后的条目，计数与之一致
-                ResultHeader(header, if (filter.isAll) realTotal else visible.size.toLong())
+                ResultHeader(header, resultPage.total, resultPage.totalExact)
+                if (paged) SearchPageControls(state.offset, resultPage.hasMore, onPageChange)
             }
             val result: @Composable (UiHit) -> Unit = { hit ->
                 HitItem(
@@ -375,17 +388,16 @@ private fun HitListPage(
                 )
             }
             if (mochi) {
-                mochiListSection(key = "hits-$page") {
-                    rows(visible, key = { it.path }) { result(it) }
+                mochiListSection(key = "hits-$tab") {
+                    rows(resultPage.hits, key = { it.path }) { result(it) }
                 }
             } else {
-                items(visible, key = { it.path }) { result(it) }
+                items(resultPage.hits, key = { it.path }) { result(it) }
             }
-            item(key = "footer-$page") {
-                val truncated = filter.isAll && realTotal > visible.size
-                AppText(
-                    if (truncated) "共命中 ${realTotal} 项，仅展示前 ${visible.size} 条，可输入更长关键词缩小范围"
-                    else "没有更多了",
+            item(key = "footer-$tab") {
+                if (paged && resultPage.hits.size > 10) SearchPageControls(state.offset, resultPage.hasMore, onPageChange)
+                else AppText(
+                    "没有更多了",
                     style = searchCaptionStyle(),
                     color = uiPalette().onSurfaceVariant,
                     modifier = Modifier
