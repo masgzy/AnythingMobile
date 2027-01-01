@@ -6,10 +6,10 @@
 //!   建索引时"走目录"与"解析文档"两种负载互相拖累。
 //!
 //! 工作模型：
-//!   遍历线程只负责收集元数据并入队解析任务（微秒级），解析由独立的
-//!   固定 worker 池消费。遍历与解析两条流水线并行，互不阻塞；
-//!   traverse 收尾时 run() 阻塞至队列排空，保证 finishScan 的
-//!   RemoveExcept 与快照落盘看到完整的全文库。
+//!   遍历线程只负责收集元数据并入队解析任务；遍历结束后启动固定
+//!   worker 池并行解析，当前不与遍历重叠。run_with_writer() 等待
+//!   worker 收尾，小批正文暂存到扫描事务，最后统一提交并发布，
+//!   再执行缺失条目清理和快照调度。
 //!
 //! 取消语义：引擎 cancel 置位后，worker 停止拾取并清空队列（在飞的
 //!   任务随解析器自身的容错自然结束），run() 快速返回。
@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use crate::engine::EngineImpl;
+use crate::fts::ScanWriter;
 
 /// 解析 worker 本地攒批阈值（Go flushAt 同款：32 条一批提交）。
 const FLUSH_AT: usize = 32;
@@ -35,6 +36,8 @@ const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 pub(crate) struct ParseTask {
     pub path: String,
     pub ext: String,
+    pub size: u64,
+    pub mtime: i64,
 }
 
 #[derive(Default)]
@@ -72,15 +75,21 @@ impl ParsePool {
     }
 
     /// 入队一个解析任务（由遍历线程调用，非阻塞）。
-    pub(crate) fn enqueue(&self, path: &str, ext: &str) {
+    pub(crate) fn enqueue(&self, path: &str, ext: &str, size: u64, mtime: i64) {
         if let Ok(mut s) = self.state.lock() {
             s.queue.push_back(ParseTask {
                 path: path.to_string(),
                 ext: ext.to_string(),
+                size,
+                mtime,
             });
             s.pending += 1;
             self.cv.notify_one();
         }
+    }
+
+    pub(crate) fn pending(&self) -> usize {
+        self.state.lock().map(|s| s.pending).unwrap_or(0)
     }
 
     /// 请求全部解析 worker 停止拾取并清空队列（取消扫描时调用）。
@@ -95,12 +104,20 @@ impl ParsePool {
     /// 启动解析 worker 池并阻塞至队列排空（或被取消）。
     /// 由 traverse 在目录遍历结束后调用：此刻不再有新任务入队，
     /// run 返回即代表本轮扫描的全文解析全部完成。
+    #[cfg(test)]
     pub(crate) fn run(self: &Arc<Self>, workers: usize) {
+        let engine = self.engine.upgrade().unwrap();
+        if let Ok(((), n)) = engine.with_parse_writer(|scan| self.run_with_writer(workers, scan)) {
+            engine.docs_indexed_add(n);
+        }
+    }
+
+    pub(crate) fn run_with_writer(self: &Arc<Self>, workers: usize, scan: &ScanWriter<'_>) {
         let workers = workers.max(1);
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let pool = Arc::clone(self);
-                scope.spawn(move || pool.worker());
+                scope.spawn(move || pool.worker(scan));
             }
         });
     }
@@ -108,11 +125,10 @@ impl ParsePool {
     /// 单个解析线程：拾取任务 → 抽取正文（攒批）→ 批量入全文库，
     /// 直到队列排空或被取消。
     ///
-    /// 攒批（Go alpha16 同款）：worker 本地攒满 32 条或队列暂时排空时
-    /// 一次性 AddBatch —— 每次提交都产生段生成/合并，逐文档提交在数千
-    /// 文档的全量建索引下开销被放大；抽取仍是逐文档，只有入库被批量化。
+    /// worker 本地攒满 32 条或队列暂时排空时暂存到扫描事务，避免
+    /// 全轮正文常驻内存；所有小批最终只执行一次 commit/reload。
     /// 取消/收尾路径同样 flush，保证已抽取正文不丢。
-    fn worker(self: &Arc<Self>) {
+    fn worker(self: &Arc<Self>, scan: &ScanWriter<'_>) {
         let Some(engine) = self.engine.upgrade() else {
             return;
         };
@@ -146,6 +162,7 @@ impl ParsePool {
             // None（失败/超时/panic）仅跳过该文档，不再 stop() 整条流水线
             //（旧实现一个坏文档会拖垮整轮索引）。
             let text = run_parse_with_timeout(&engine, &task, PARSE_TIMEOUT);
+            engine.record_parse_result(&task, text.is_some());
             if let Some(text) = text {
                 buf.push((task.path.clone(), text));
             }
@@ -159,30 +176,35 @@ impl ParsePool {
             }
 
             if buf.len() >= FLUSH_AT {
-                self.flush(&engine, &mut buf);
+                self.flush(&engine, scan, &mut buf);
             } else if let Ok(s) = self.state.lock() {
                 // 队列暂时排空时顺手 flush：大文档在队尾堆积时降低不可见窗口
                 if s.queue.is_empty() {
                     drop(s);
-                    self.flush(&engine, &mut buf);
+                    self.flush(&engine, scan, &mut buf);
                 }
             }
         }
-        self.flush(&engine, &mut buf);
+        self.flush(&engine, scan, &mut buf);
     }
 
-    /// 攒批入库：成功条数计入 docs_indexed 并按 phase="index" 上报进度
-    /// （大文档解析期间文件计数会停顿，宿主据此显示"正在解析文档"）。
-    fn flush(&self, engine: &Arc<EngineImpl>, buf: &mut Vec<(String, String)>) {
+    /// 攒批暂存，并按 phase="index" 上报已处理进度；docs_indexed
+    /// 仅在扫描事务最终提交成功后更新。
+    fn flush(
+        &self,
+        engine: &Arc<EngineImpl>,
+        scan: &ScanWriter<'_>,
+        buf: &mut Vec<(String, String)>,
+    ) {
         if buf.is_empty() {
             return;
         }
         let docs = std::mem::take(buf);
-        let n = engine.content_add_batch(&docs);
-        if n > 0 {
-            let total = engine.docs_indexed_add(n);
-            engine.notify_progress("index", total);
+        if let Err(error) = scan.add_batch(&docs) {
+            engine.notify_error("index", &format!("core: 文档批量入库失败: {error}"));
         }
+        // 暂存不等于已落盘；最终 docs_indexed 只在统一提交成功后增加。
+        engine.notify_parse_progress();
     }
 }
 
@@ -236,7 +258,7 @@ mod tests {
         let engine = crate::engine::EngineImpl::new_for_test();
         let pool = Arc::new(ParsePool::new(&engine));
         for i in 0..10 {
-            pool.enqueue(&format!("/x/f{i}.txt"), ".txt");
+            pool.enqueue(&format!("/x/f{i}.txt"), ".txt", 1, 0);
         }
         assert_eq!(pool.state.lock().unwrap().pending, 10);
         pool.stop();
@@ -266,7 +288,7 @@ mod tests {
         }
         let engine = crate::engine::EngineImpl::new_for_test();
         let pool = Arc::new(ParsePool::new(&engine));
-        pool.enqueue(p.to_str().unwrap(), ".docx");
+        pool.enqueue(p.to_str().unwrap(), ".docx", p.metadata().unwrap().len(), 0);
         pool.run(1);
         assert_eq!(pool.state.lock().unwrap().pending, 0);
         assert!(pool.state.lock().unwrap().queue.is_empty());
@@ -278,7 +300,7 @@ mod tests {
         engine.cancel_scan();
         assert!(engine.is_cancelled());
         let pool = Arc::new(ParsePool::new(&engine));
-        pool.enqueue("/x/f.docx", ".docx");
+        pool.enqueue("/x/f.docx", ".docx", 1, 0);
         pool.run(1);
         // cancel 置位：任务被丢弃
         assert_eq!(engine.stats_indexed_docs(), 0);

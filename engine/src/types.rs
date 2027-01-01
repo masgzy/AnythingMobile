@@ -162,6 +162,16 @@ pub struct Stats {
     pub host_cb_errors: i64,
     #[serde(rename = "duration_ms")]
     pub duration_ms: i64,
+    /// 墙钟分阶段耗时；parse_ms 含正文分词和一次批量提交，不是纯解析 CPU 时间。
+    pub walk_ms: i64,
+    pub parse_ms: i64,
+    pub finalize_ms: i64,
+    pub parse_attempted: i64,
+    /// 失败退避期间跳过的文档数，不代表已成功索引。
+    pub parse_skipped: i64,
+    pub parse_failed: i64,
+    /// 正文已存在且元数据未变化，本轮无需重读。
+    pub parse_reused: i64,
     pub cancelled: bool,
     /// 本次是否为首次建索引（索引从空开始）。
     #[serde(rename = "first_build")]

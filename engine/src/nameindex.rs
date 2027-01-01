@@ -619,6 +619,14 @@ impl NameIndex {
             .collect()
     }
 
+    /// 判断路径仍在主表，用于清理已删除文件的轻量重试记录。
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        self.inner
+            .read()
+            .map(|inner| inner.by_path.contains_key(path))
+            .unwrap_or(false)
+    }
+
     /// 已索引条目数。
     pub fn count(&self) -> i64 {
         self.inner

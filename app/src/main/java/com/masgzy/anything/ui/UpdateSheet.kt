@@ -28,6 +28,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.masgzy.anything.BuildConfig
 import com.masgzy.anything.R
 import com.masgzy.anything.data.DesignStyle
 import com.masgzy.anything.data.UpdateRepository
@@ -47,6 +48,8 @@ fun UpdateSheet(
     release: UpdateRepository.ReleaseInfo,
     onDismiss: () -> Unit,
 ) {
+    // 离线包即使收到旧状态，也不能显示可操作的联网下载入口。
+    if (!BuildConfig.UPDATE_CHECK) return
     val uriHandler = LocalUriHandler.current
     val isCi = release.ciRunNumber != null
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
@@ -69,7 +72,9 @@ fun UpdateSheet(
                 Spacer(Modifier.size(12.dp))
             }
             AppText(
-                (if (isCi) "发现 CI 新版 " else "发现新版本 ") + release.tagName.removePrefix("v"),
+                (if (release.isChannelSwitch) {
+                    if (isCi) "可下载 CI 体验版 " else "可下载正式版 "
+                } else if (isCi) "发现 CI 新版 " else "发现新版本 ") + release.tagName.removePrefix("v"),
                 style = when {
                     mochi -> MochiTheme.textStyles.titleLarge
                     miuix -> MiuixTheme.textStyles.title3
@@ -79,6 +84,13 @@ fun UpdateSheet(
             )
         }
 
+        if (release.isChannelSwitch) {
+            AppText(
+                "正式版与 CI 体验版是不同应用包，不能互相覆盖安装，可同时保留；设置与索引数据独立。此处提供所选渠道的可下载版本，不表示比当前应用更新。",
+                color = palette.primary,
+                modifier = Modifier.padding(horizontal = horizontalInset, vertical = 8.dp),
+            )
+        }
         val body = release.body.ifBlank { "（本次发布未填写更新说明）" }
         if (mochi) {
             MochiSurface(

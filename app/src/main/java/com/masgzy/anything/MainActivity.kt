@@ -1,7 +1,6 @@
 package com.masgzy.anything
 
 import android.os.Bundle
-import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -23,7 +22,6 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
@@ -48,11 +46,10 @@ import com.masgzy.anything.ui.AppearanceDialog
 import com.masgzy.anything.ui.AppearanceOptions
 import com.masgzy.anything.ui.DirectoryScreen
 import com.masgzy.anything.ui.FloatingBottomBar
-import com.masgzy.anything.ui.FrameTestAppearance
-import com.masgzy.anything.ui.FrameTestCountdown
-import com.masgzy.anything.ui.FrameTestDialogs
-import com.masgzy.anything.ui.FrameTestEffects
-import com.masgzy.anything.ui.FrameTestState
+import com.masgzy.anything.ui.EngineBenchmarkDialogs
+import com.masgzy.anything.ui.EngineBenchmarkEffects
+import com.masgzy.anything.ui.EngineBenchmarkState
+import com.masgzy.anything.data.ScanPhase
 import com.masgzy.anything.ui.LocalFloatingBarPadding
 import com.masgzy.anything.ui.SearchScreen
 import com.masgzy.anything.ui.SettingsScreen
@@ -105,7 +102,6 @@ class MainActivity : ComponentActivity() {
             Root(
                 viewModel = viewModel,
                 onRequestAllFiles = { StoragePermissions.requestAllFiles(this@MainActivity) },
-                window = window,
             )
         }
     }
@@ -115,7 +111,6 @@ class MainActivity : ComponentActivity() {
 private fun Root(
     viewModel: AppViewModel,
     onRequestAllFiles: () -> Unit,
-    window: Window,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     // pager 状态提升到主题之外：各风格的主题包装层不同，切换时会重建主题内
@@ -156,7 +151,6 @@ private fun Root(
                     onRequestAllFiles,
                     onShowWelcome = { showWelcome = true },
                     pagerState = pagerState,
-                    window = window,
                 )
             }
         }
@@ -198,7 +192,6 @@ private fun MainShell(
     onRequestAllFiles: () -> Unit,
     onShowWelcome: () -> Unit,
     pagerState: androidx.compose.foundation.pager.PagerState,
-    window: Window,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -221,9 +214,13 @@ private fun MainShell(
         { pagerState.currentPage + pagerState.currentPageOffsetFraction }
     }
     val layers = rememberBottomBarLayers(settings, surface, pagerPosition)
-    val frameTest = remember { FrameTestState() }
-    val testedAppearance = FrameTestAppearance(settings.designStyle.name, layers.mode, settings.showPaginator)
-    FrameTestEffects(window, frameTest, testedAppearance)
+    val benchmark = remember { EngineBenchmarkState() }
+    val repoState by viewModel.repo.state.collectAsStateWithLifecycle()
+    EngineBenchmarkEffects(benchmark)
+    // Automatic production updates always retain priority; cancel only our private benchmark.
+    LaunchedEffect(repoState.phase) {
+        if (repoState.phase != ScanPhase.IDLE) benchmark.cancel()
+    }
 
     // —— 底栏占位实测（NPatch dynamicFloatingBottomBarPadding 同款）——
     val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -231,12 +228,12 @@ private fun MainShell(
     val onBarHeight: (androidx.compose.ui.unit.Dp) -> Unit = { barPadding = it }
 
     // 返回语义：子页面优先关闭；否则目录/设置 tab 平滑滚回搜索（与底栏语义一致）
-    BackHandler(enabled = settledPage != 0 && !showSyntaxHelp && !showLog && appearance == null && frameTest.running == null) {
+    BackHandler(enabled = settledPage != 0 && !showSyntaxHelp && !showLog && appearance == null && benchmark.running == null) {
         scope.launch { pagerState.animateScrollToPage(0) }
     }
     BackHandler(enabled = showSyntaxHelp) { showSyntaxHelp = false }
     BackHandler(enabled = showLog) { showLog = false }
-    BackHandler(enabled = frameTest.running != null) { frameTest.cancel() }
+    BackHandler(enabled = benchmark.running != null) { benchmark.cancel() }
 
     // 底栏占位 padding 对整个壳生效（页面滚动尾部 contentPadding 消费它）
     CompositionLocalProvider(LocalFloatingBarPadding provides barPadding) {
@@ -259,7 +256,7 @@ private fun MainShell(
                     onOpenSyntaxHelp = { showSyntaxHelp = true },
                     onOpenLog = { showLog = true },
                     onAppearance = { appearance = it },
-                    onFrameTest = if (frameTest.running == null) frameTest::open else null,
+                    onEngineBenchmark = if (benchmark.running == null) benchmark::open else null,
                 )
                 else -> SearchScreen(
                     viewModel = viewModel,
@@ -329,14 +326,13 @@ private fun MainShell(
                 onBarHeight = onBarHeight,
             )
         }
-        FrameTestCountdown(frameTest, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 8.dp))
         }
     }
 
     // 外观选择优先，避免启动检查返回时两个弹层同时抢焦点。
     val dialog = appearance
-    if (frameTest.engaged) {
-        FrameTestDialogs(frameTest, testedAppearance)
+    if (benchmark.engaged) {
+        EngineBenchmarkDialogs(benchmark, repoState.phase != ScanPhase.IDLE)
     } else if (dialog != null) {
         AppearanceOptions(dialog, viewModel, onDismiss = { appearance = null })
     } else if (updateState is AppViewModel.UpdateState.Available) {

@@ -73,6 +73,23 @@ class CiUpdatesTest {
         }?.version)
     }
 
+    @Test
+    fun releaseToCiHasNoInstalledRunBaselineButStillRequiresAValidZip() = runBlocking {
+        val visited = mutableListOf<Long>()
+        val found = CiUpdates.latestInstallable(null, listOf(run(0), run(5), run(6), run(7))) { id ->
+            visited.add(id)
+            when (id) {
+                7L -> listOf(artifact(7, expired = true))
+                6L -> listOf(artifact(6).copy(name = artifact(6).name + ".apk"))
+                5L -> listOf(artifact(5))
+                else -> error("Invalid run must not be inspected")
+            }
+        }
+        assertEquals(listOf(7L, 6L, 5L), visited)
+        assertEquals(CiUpdates.Update(run(5), "1.0.0-alpha32-ci.5"), found)
+        assertNull(CiUpdates.latestInstallable(null, listOf(run(0), run(-1))) { error("Invalid run") })
+    }
+
     private fun run(number: Int, conclusion: String = "success") =
         CiUpdates.Run(number.toLong(), number, "main", conclusion, CiUpdates.WORKFLOW_PATH, "push", "masgzy/AnythingMobile")
 

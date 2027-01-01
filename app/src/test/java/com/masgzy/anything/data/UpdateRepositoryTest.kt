@@ -8,6 +8,23 @@ import org.junit.Test
 
 class UpdateRepositoryTest {
     @Test
+    fun ciToReleaseOffersSelectedPackageWithoutComparingInstalledVersion() {
+        // CI run/base versions are from a different package and cannot order release versions.
+        for (current in listOf("99.0.0-ci.100000", "1.0.0-alpha32-ci.123", "local-ci")) {
+            assertEquals(true, UpdateRepository.shouldOfferRelease("v1.0.0-alpha1", current, UpdateChannel.CI))
+        }
+        assertNull(UpdateRepository.shouldOfferRelease("invalid-tag", "1.0.0-ci.123", UpdateChannel.CI))
+    }
+
+    @Test
+    fun releaseToReleaseStillRequiresANewerValidVersion() {
+        assertEquals(true, UpdateRepository.shouldOfferRelease("v1.0.0-alpha33", "1.0.0-alpha32+sig", UpdateChannel.RELEASE))
+        assertEquals(false, UpdateRepository.shouldOfferRelease("v1.0.0-alpha32", "1.0.0-alpha32+sig", UpdateChannel.RELEASE))
+        assertEquals(false, UpdateRepository.shouldOfferRelease("v1.0.0-alpha31", "1.0.0-alpha32+sig", UpdateChannel.RELEASE))
+        assertNull(UpdateRepository.shouldOfferRelease("v1.0.0", "unknown", UpdateChannel.RELEASE))
+    }
+
+    @Test
     fun signedTagsCompareByAlphaNumber() {
         assertTrue(UpdateRepository.isNewer("v1.0.0-alpha32+sig", "1.0.0-alpha30"))
         assertTrue(UpdateRepository.isNewer("v1.0.0-alpha32+sig", "1.0.0-alpha31+sig"))

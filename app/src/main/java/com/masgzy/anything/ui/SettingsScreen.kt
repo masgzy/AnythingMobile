@@ -82,6 +82,7 @@ import com.masgzy.anything.data.RoleColors
 import com.masgzy.anything.data.ScanPhase
 import com.masgzy.anything.data.ShizukuAccess
 import com.masgzy.anything.data.ThemeMode
+import com.masgzy.anything.data.UpdateChannel
 import com.masgzy.anything.log.AppLogger
 import com.masgzy.anything.ui.theme.ColorTupleDefaults
 import com.masgzy.anything.ui.theme.LocalUiMode
@@ -128,7 +129,7 @@ internal fun SettingsScreen(
     onOpenSyntaxHelp: () -> Unit,
     onOpenLog: () -> Unit,
     onAppearance: (AppearanceDialog) -> Unit,
-    onFrameTest: (() -> Unit)?,
+    onEngineBenchmark: (() -> Unit)?,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val repoState by viewModel.repo.state.collectAsStateWithLifecycle()
@@ -348,10 +349,10 @@ internal fun SettingsScreen(
             GroupCard("其他") {
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_bug_report),
-                    title = "性能测试",
-                    subtitle = "在当前界面测量滚动或切页的帧耗时",
-                    enabled = onFrameTest != null,
-                    onClick = onFrameTest,
+                    title = "Android 引擎性能测试",
+                    subtitle = "独立临时样本：建索引、DOCX 解析、增量更新与搜索，不改现有索引",
+                    enabled = onEngineBenchmark != null,
+                    onClick = onEngineBenchmark,
                 )
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_help),
@@ -381,17 +382,39 @@ internal fun SettingsScreen(
                     },
                 )
                 if (BuildConfig.UPDATE_CHECK) {
-                    val ci = BuildConfig.BUILD_TYPE == "ci"
+                    val ci = settings.updateChannel == UpdateChannel.CI
+                    val crossChannel = settings.updateChannel != UpdateChannel.forBuildType(BuildConfig.BUILD_TYPE)
+                    var showUpdateChannelDialog by remember { mutableStateOf(false) }
+                    PreferenceItem(
+                        icon = painterResource(R.drawable.ic_system_update_alt),
+                        title = "更新渠道",
+                        subtitle = settings.updateChannel.label + " · 手动与启动检查均使用此渠道" +
+                            if (crossChannel) "；与当前应用不同包，不能覆盖安装，数据独立" else "",
+                        onClick = { showUpdateChannelDialog = true },
+                    )
+                    if (showUpdateChannelDialog) {
+                        OptionsDialog(
+                            title = "更新渠道（正式版与 CI 不同包，数据独立）",
+                            options = UpdateChannel.entries.map { it to it.label },
+                            selected = settings.updateChannel,
+                            onSelect = { channel -> viewModel.updateSettings { it.copy(updateChannel = channel) } },
+                            onDismiss = { showUpdateChannelDialog = false },
+                        )
+                    }
                     PreferenceItem(
                         icon = painterResource(R.drawable.ic_info),
-                        title = if (ci) "CI 体验版" else "版本",
+                        title = "检查${settings.updateChannel.label}更新",
                         subtitle = when (val us = updateState) {
                             is AppViewModel.UpdateState.Checking -> "正在检查更新…"
                             is AppViewModel.UpdateState.UpToDate ->
-                                "${BuildConfig.VERSION_NAME} · " + if (ci) "未发现可下载的 CI 新版" else "未发现更新"
+                                "${BuildConfig.VERSION_NAME} · " + when {
+                                    crossChannel -> "所选渠道暂无可下载版本"
+                                    ci -> "未发现可下载的 CI 新版"
+                                    else -> "未发现更新"
+                                }
                             is AppViewModel.UpdateState.Failed ->
                                 "检查失败：${us.message} · 点击重试"
-                            else -> "${BuildConfig.VERSION_NAME} · " + if (ci) "点击检查 CI 更新" else "GPL-3.0 · 点击检查更新"
+                            else -> "当前 ${BuildConfig.VERSION_NAME} · 点击检查${settings.updateChannel.label}"
                         },
                         onClick = { viewModel.checkForUpdates(manual = true) },
                         trailing = {
@@ -406,8 +429,9 @@ internal fun SettingsScreen(
                     SwitchItem(
                         icon = painterResource(R.drawable.ic_system_update_alt),
                         title = "启动时检查更新",
-                        subtitle = if (ci) "检查 Android CI 的可下载构建；关闭后仍可手动检查"
-                            else "进入应用几秒后向 GitHub 查询新版本，发现更新时提醒；关闭后仍可在上方手动检查",
+                        subtitle = "进入应用几秒后检查${settings.updateChannel.label}" +
+                            if (crossChannel) "的可下载版本（不同包）；关闭后仍可手动检查"
+                            else "更新；关闭后仍可手动检查",
                         checked = settings.autoCheckUpdates,
                         onCheckedChange = { v ->
                             viewModel.updateSettings { s -> s.copy(autoCheckUpdates = v) }
@@ -418,8 +442,7 @@ internal fun SettingsScreen(
                     PreferenceItem(
                         icon = painterResource(R.drawable.ic_info),
                         title = "版本",
-                        subtitle = "${BuildConfig.VERSION_NAME} · 离线版 · 不检查更新，" +
-                            "新版本请到 GitHub 仓库查看",
+                        subtitle = "${BuildConfig.VERSION_NAME} · 离线版 · 不联网检查更新",
                     )
                 }
             }

@@ -9,7 +9,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * 正常版通过 GitHub Releases 检查更新；CI 版只查看 Android CI 的构建产物。
+ * 按用户选择检查 GitHub Releases 或 Android CI 构建产物，与当前安装包渠道独立。
  *
  * 设计要点：
  *  - 用 `releases?per_page=1` 而非 `releases/latest`：本项目所有发布均标记
@@ -29,7 +29,7 @@ object UpdateRepository {
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 8_000
 
-    val isCiBuild: Boolean get() = BuildConfig.BUILD_TYPE == "ci"
+    val installedChannel: UpdateChannel get() = UpdateChannel.forBuildType(BuildConfig.BUILD_TYPE)
 
     data class ReleaseInfo(
         val tagName: String,
@@ -37,29 +37,35 @@ object UpdateRepository {
         val body: String,
         val htmlUrl: String,
         val ciRunNumber: Int? = null,
+        /** 不同 applicationId，不能覆盖安装，也不共享应用数据。 */
+        val isChannelSwitch: Boolean = false,
     )
 
-    /** Returns only a newer, downloadable build; network and malformed version errors propagate. */
-    suspend fun findUpdate(): ReleaseInfo? = withContext(Dispatchers.IO) {
+    /** 同渠道仅返回新版；跨渠道返回可下载版本，不比较两个包的版本号或 versionCode。 */
+    suspend fun findUpdate(channel: UpdateChannel): ReleaseInfo? = withContext(Dispatchers.IO) {
         if (!BuildConfig.UPDATE_CHECK) return@withContext null
-        if (isCiBuild) return@withContext findCiUpdate()
+        if (channel == UpdateChannel.CI) return@withContext findCiUpdate()
         val arr = JSONArray(getJson("/releases?per_page=1"))
         if (arr.length() == 0) error("仓库暂无任何 Release")
         val o = arr.getJSONObject(0)
         val tag = o.getString("tag_name")
-        val newer = compareVersions(tag) ?: error("无法识别版本号，请到 GitHub 查看发布页")
-        if (newer <= 0) return@withContext null
+        val available = shouldOfferRelease(tag, BuildConfig.VERSION_NAME, installedChannel)
+            ?: error("无法识别版本号，请到 GitHub 查看发布页")
+        if (!available) return@withContext null
         ReleaseInfo(
             tagName = tag,
             name = o.optString("name"),
             body = o.optString("body"),
             htmlUrl = o.optString("html_url").takeIf { it.startsWith("$REPO_URL/releases/tag/") } ?: REPO_URL,
+            isChannelSwitch = installedChannel != channel,
         )
     }
 
     private suspend fun findCiUpdate(): ReleaseInfo? {
-        val current = CiUpdates.currentRun(BuildConfig.VERSION_NAME)
-            ?: error("无法识别本机 CI 版本号，请到 GitHub Actions 查看构建")
+        val current = if (installedChannel == UpdateChannel.CI) {
+            CiUpdates.currentRun(BuildConfig.VERSION_NAME)
+                ?: error("无法识别本机 CI 版本号，请到 GitHub Actions 查看构建")
+        } else null
         val path = "/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=${CiUpdates.RUNS_PAGE_SIZE}"
         val runs = JSONObject(getJson(path)).getJSONArray("workflow_runs").objects().map { o ->
             CiUpdates.Run(
@@ -79,6 +85,7 @@ object UpdateRepository {
             body = "main 分支的 Android CI 构建 #${update.run.number} 已通过。通过 nightly.link 下载本次构建的 ZIP，无需登录 GitHub；解压后安装其中的 APK。",
             htmlUrl = CiUpdates.downloadUrl(update.run.id),
             ciRunNumber = update.run.number,
+            isChannelSwitch = installedChannel != UpdateChannel.CI,
         )
     }
 
@@ -109,6 +116,13 @@ object UpdateRepository {
         """[vV]?([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?""" +
             """(?:-(alpha|beta|rc)([0-9]+))?(?:-ci)?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*+)?""",
     )
+
+    /** null 为版本损坏；跨包只验证发布标签，不尝试解析/比较已安装 CI 的版本。 */
+    internal fun shouldOfferRelease(remote: String, current: String, installed: UpdateChannel): Boolean? {
+        if (parseVersion(remote) == null) return null
+        if (installed != UpdateChannel.RELEASE) return true
+        return compareVersions(remote, current)?.let { it > 0 }
+    }
 
     /** 比较失败不能等同于「已是最新」。正数表示远端较新。 */
     internal fun compareVersions(remote: String, current: String = BuildConfig.VERSION_NAME): Int? {

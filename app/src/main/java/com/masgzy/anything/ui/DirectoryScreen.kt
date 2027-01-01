@@ -84,6 +84,21 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
             verticalArrangement = Arrangement.spacedBy(if (miuix) 12.dp else 16.dp),
         ) {
             item(key = "status") { DirectoryIndexStatus(indexStats, externalCount, scanning) }
+            if (!scanning) {
+                repoState.lastSummary?.takeIf { !it.recovered }?.let { summary ->
+                    summary.diagnostics?.let { diagnostics ->
+                        item(key = "scan-diagnostics") {
+                            DirectoryCard {
+                                DirectoryInfoRow(
+                                    if (summary.local) "最近一次局部同步耗时" else "最近一次引擎扫描耗时",
+                                    "总计 ${summary.durationMs} ms${if (summary.cancelled) "（已取消）" else ""}\n${diagnostics.report()}",
+                                    R.drawable.ic_travel_explore,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             if (scanning) {
                 item(key = "progress") {
                     DirectoryScanProgress(

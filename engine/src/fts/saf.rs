@@ -77,16 +77,31 @@ impl ContentStore {
             Ok(())
         })();
         if let Err(e) = result {
-            if dirty {
-                writer.rollback().map_err(failure)?;
+            if dirty && let Err(rollback_error) = writer.rollback() {
+                // 与扫描事务一致：回滚失败后不允许后续提交残留操作。
+                lock.take();
+                return Err(failure(rollback_error));
             }
             return Err(e);
         }
         if dirty {
-            let _ = core.reader.reload();
-            let mut ids = core.id_set.write().unwrap();
-            ids.retain(|p| !in_scope(p));
-            ids.extend(retained);
+            if let Err(e) = core.reader.reload() {
+                core.ids_need_reload
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(EngineError::new(format!(
+                    "core: 授权目录正文已提交但发布失败，可重试: {e}"
+                )));
+            }
+            if core
+                .ids_need_reload
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                ContentStore::reload_id_set_impl(&core);
+            } else {
+                let mut ids = core.id_set.write().unwrap();
+                ids.retain(|p| !in_scope(p));
+                ids.extend(retained);
+            }
         }
         Ok(batch)
     }

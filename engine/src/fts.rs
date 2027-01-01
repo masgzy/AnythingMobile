@@ -38,6 +38,9 @@ use crate::textutil::base_name;
 use crate::types::FileHit;
 
 mod saf;
+mod scan;
+
+pub(crate) use scan::ScanWriter;
 
 /// 单文档入库文本上限（1MB，超出按 rune 截断；Go `maxFTSText` 同款）。
 pub(crate) const MAX_FTS_TEXT: usize = 1 << 20;
@@ -185,6 +188,8 @@ struct StoreCore {
     f_words: tantivy::schema::Field,
     f_text: tantivy::schema::Field,
     id_set: RwLock<HashSet<String>>,
+    // commit 成功但 reader.reload 失败后，下一次成功发布须完整重建路径缓存。
+    ids_need_reload: std::sync::atomic::AtomicBool,
 }
 
 pub struct ContentStore {
@@ -296,6 +301,7 @@ impl ContentStore {
             f_words,
             f_text,
             id_set: RwLock::new(HashSet::new()),
+            ids_need_reload: std::sync::atomic::AtomicBool::new(false),
         };
         Self::reload_id_set_impl(&core);
         Ok(core)
@@ -334,77 +340,21 @@ impl ContentStore {
         if self.is_broken() || docs.is_empty() {
             return 0;
         }
-        // 预处理与 add 逐条一致：归一化 → 空判断 → 截断；同路径去重保尾
-        let mut prepared: Vec<(String, String)> = Vec::with_capacity(docs.len());
-        let mut seen: HashMap<&str, usize> = HashMap::with_capacity(docs.len());
-        for (path, text) in docs {
-            let t = crate::textutil::normalize_for_store(text);
-            if t.trim().is_empty() {
-                continue;
-            }
-            let t = crate::textutil::truncate_runes(&t, MAX_FTS_TEXT).to_string();
-            if t.is_empty() {
-                continue;
-            }
-            if let Some(i) = seen.get(path.as_str()) {
-                prepared[*i].1 = t;
-                continue;
-            }
-            seen.insert(path, prepared.len());
-            prepared.push((path.clone(), t));
-        }
+        let prepared = scan::prepare_batch(docs);
         if prepared.is_empty() {
             return 0;
         }
-
-        let core = match self.core() {
-            Some(c) => c,
-            None => return 0,
-        };
-        if self.commit_batch(&core, &prepared) {
-            let mut ids = core.id_set.write().unwrap();
-            for (p, _) in &prepared {
-                ids.insert(p.clone());
-            }
-            return prepared.len();
+        if let Ok((_, count)) = self.with_scan_writer(|scan| scan.add_prepared(&prepared)) {
+            return count;
         }
-        // 整批失败：回退逐条隔离坏文档（Go addOneByOne 同款）
+        // 整批失败先 rollback，再逐条隔离；失败批次不能泄漏到下一次 commit。
         let mut ok = 0;
         for (p, t) in &prepared {
-            if self.commit_batch(&core, &[(p.clone(), t.clone())]) {
-                core.id_set.write().unwrap().insert(p.clone());
-                ok += 1;
+            if let Ok((_, count)) =
+                self.with_scan_writer(|scan| scan.add_prepared(&[(p.clone(), t.clone())]))
+            {
+                ok += count;
             }
-        }
-        ok
-    }
-
-    /// 单次 commit 提交一批 upsert（delete+add）。
-    fn commit_batch(&self, core: &StoreCore, batch: &[(String, String)]) -> bool {
-        let mut guard = match core.writer.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        let Some(writer) = guard.as_mut() else {
-            return false; // 已关闭/重置中
-        };
-        let mut ok = true;
-        for (path, text) in batch {
-            writer.delete_term(Term::from_field_text(core.f_path, path));
-            let mut doc = TantivyDocument::new();
-            doc.add_text(core.f_path, path.as_str());
-            doc.add_text(core.f_big, text.as_str());
-            doc.add_text(core.f_words, text.as_str());
-            doc.add_text(core.f_text, text.as_str());
-            if writer.add_document(doc).is_err() {
-                ok = false;
-            }
-        }
-        if ok && writer.commit().is_err() {
-            ok = false;
-        }
-        if ok {
-            let _ = core.reader.reload();
         }
         ok
     }
@@ -417,30 +367,16 @@ impl ContentStore {
     /// 批量移除多个文档：单次 commit 提交（alpha26 增量优化 —— 变更文档
     /// 在旧实现里逐条 remove，每个文档都触发一次 tantivy commit +
     /// reader.reload，多文档变更时提交次数线性放大，Android flash 上
-    /// 单次 commit 可达百毫秒级）。返回实际移除的路径数；commit 失败
-    /// 仍按移除计数返回（与 remove/remove_except 语义一致）。
+    /// 单次 commit 可达百毫秒级）。返回成功提交并发布的移除路径数；
+    /// 失败时回滚且不提前修改 id_set。
     pub fn remove_batch(&self, paths: &[String]) -> usize {
         if paths.is_empty() {
             return 0;
         }
-        let core = match self.core() {
-            Some(c) => c,
-            None => return 0,
-        };
-        let victims: Vec<String> = {
-            let mut ids = match core.id_set.write() {
-                Ok(g) => g,
-                Err(_) => return 0,
-            };
-            paths.iter().filter(|p| ids.remove(*p)).cloned().collect()
-        };
-        if victims.is_empty() {
-            return 0;
-        }
-        if !self.commit_deletes(&core, victims.iter().cloned()) {
-            return victims.len();
-        }
-        victims.len()
+        self.with_scan_writer(|scan| scan.remove_batch(paths))
+            .ok()
+            .and_then(|(removed, _)| removed.ok())
+            .unwrap_or(0)
     }
 
     /// 文件清理后直接与名称索引对照，不再为全部文件另存一份路径集合。
@@ -458,45 +394,21 @@ impl ContentStore {
     }
 
     pub(crate) fn remove_where(&self, matches: impl Fn(&str) -> bool) -> usize {
-        let core = match self.core() {
-            Some(c) => c,
-            None => return 0,
-        };
-        let victims: Vec<String> = {
-            let ids = core.id_set.read().unwrap();
-            ids.iter().filter(|p| matches(p)).cloned().collect()
-        };
-        if victims.is_empty() {
-            return 0;
-        }
-        {
-            let mut ids = core.id_set.write().unwrap();
-            for p in &victims {
-                ids.remove(p);
-            }
-        }
-        if !self.commit_deletes(&core, victims.iter().cloned()) {
-            return victims.len(); // 与 Go 一致：删除批次失败仍按移除计数返回
-        }
-        victims.len()
-    }
-
-    fn commit_deletes(&self, core: &StoreCore, paths: impl Iterator<Item = String>) -> bool {
-        let mut guard = match core.writer.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        let Some(writer) = guard.as_mut() else {
-            return false;
-        };
-        for p in paths {
-            writer.delete_term(Term::from_field_text(core.f_path, &p));
-        }
-        let ok = writer.commit().is_ok();
-        if ok {
-            let _ = core.reader.reload();
-        }
-        ok
+        self.with_scan_writer(|scan| {
+            let victims: Vec<_> = scan
+                .core
+                .id_set
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|p| matches(p))
+                .cloned()
+                .collect();
+            scan.remove_batch(&victims)
+        })
+        .ok()
+        .and_then(|(removed, _)| removed.ok())
+        .unwrap_or(0)
     }
 
     /// 全文库中是否已存在该路径的正文（增量扫描补解析判据）。

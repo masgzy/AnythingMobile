@@ -3,6 +3,7 @@ package com.masgzy.anything.data
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import com.masgzy.anything.BuildConfig
 import com.masgzy.anything.log.AppLogger
 import com.masgzy.anything.ui.theme.ColorTupleDefaults
 import com.masgzy.anything.ui.theme.PaletteStyle
@@ -84,8 +85,9 @@ data class AppSettings(
     val welcomeSeen: Boolean = false,
     /** 调试日志记录等级（android.util.Log 优先级）：低于它的不进日志缓冲。 */
     val logLevel: Int = AppLogger.INFO,
-    /** 启动时自动检查更新（GitHub Releases API）；关闭后仍可设置页手动检查。 */
+    /** 启动时按所选渠道检查更新；关闭后仍可设置页手动检查。 */
     val autoCheckUpdates: Boolean = true,
+    val updateChannel: UpdateChannel = UpdateChannel.forBuildType(BuildConfig.BUILD_TYPE),
 )
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
@@ -195,6 +197,7 @@ class SettingsRepository(context: Context) {
         welcomeSeen = prefs.getBoolean(KEY_WELCOME_SEEN, false),
         logLevel = prefs.getInt(KEY_LOG_LEVEL, AppLogger.INFO),
         autoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
+        updateChannel = UpdateChannel.fromPreference(prefs.getString(KEY_UPDATE_CHANNEL, null), BuildConfig.BUILD_TYPE),
     )
 
     fun setThemeMode(mode: ThemeMode) = put(KEY_THEME, mode.name)
@@ -255,6 +258,8 @@ class SettingsRepository(context: Context) {
 
     fun setAutoCheckUpdates(v: Boolean) = put(KEY_AUTO_CHECK_UPDATES, v)
 
+    fun setUpdateChannel(v: UpdateChannel) = put(KEY_UPDATE_CHANNEL, v.name)
+
     private fun put(key: String, value: String) = prefs.edit { putString(key, value) }
 
     private fun put(key: String, value: Boolean) = prefs.edit { putBoolean(key, value) }
@@ -290,6 +295,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_WELCOME_SEEN = "welcome_seen"
         private const val KEY_LOG_LEVEL = "log_level"
         private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"
+        private const val KEY_UPDATE_CHANNEL = "update_channel"
 
         @Volatile
         private var instance: SettingsRepository? = null

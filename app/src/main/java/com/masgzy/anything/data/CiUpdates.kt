@@ -34,12 +34,13 @@ internal object CiUpdates {
     }
 
     suspend fun latestInstallable(
-        current: Int,
+        // null 表示从正式版选择 CI：不同包之间没有可比较的 run 基线。
+        current: Int?,
         runs: List<Run>,
         artifactsFor: suspend (Long) -> List<Artifact>,
     ): Update? {
         for (run in runs.sortedByDescending { it.number }) {
-            if (run.number <= current || run.id <= 0 || run.branch != "main" ||
+            if (run.number <= 0 || (current != null && run.number <= current) || run.id <= 0 || run.branch != "main" ||
                 run.conclusion != "success" || run.path != WORKFLOW_PATH ||
                 (run.event != "push" && run.event != "workflow_dispatch") ||
                 !run.headRepository.equals("masgzy/AnythingMobile", ignoreCase = true)) continue

@@ -108,6 +108,7 @@ data class ScanSummary(
     val recovered: Boolean = false,
     /** 监听事件不弹完成横条、不联动 Shizuku 枚举。 */
     val local: Boolean = false,
+    val diagnostics: ScanDiagnostics? = null,
 ) {
     /** 是否发生了实际变化（决定"索引更新完成"提示是否带变化数）。 */
     val changed: Boolean get() = added > 0 || updated > 0 || removed > 0
@@ -224,7 +225,7 @@ class EngineRepository(context: Context) {
                 // phase="index"：文档解析阶段（大文档解析期间文件计数会停顿，
                 // 单独上报让用户看到进展而非卡住的扫描数）
                 val indexing = phase == "index"
-                val text = if (indexing) "正在解析文档内容… 已解析 $done 篇"
+                val text = if (indexing) "正在处理文档内容… 已处理 $done 篇"
                 else "更新索引中… 已扫描 $done 项"
                 _state.value = _state.value.copy(
                     scanned = if (indexing) _state.value.scanned else done,
@@ -245,6 +246,14 @@ class EngineRepository(context: Context) {
                     cancelled = o?.optBoolean("cancelled") ?: false,
                     firstBuild = o?.optBoolean("first_build") ?: false,
                     local = localScan,
+                    diagnostics = o?.takeIf { it.has("walk_ms") }?.let {
+                        ScanDiagnostics(
+                            walkMs = it.optLong("walk_ms"), parseMs = it.optLong("parse_ms"),
+                            finalizeMs = it.optLong("finalize_ms"), attempted = it.optLong("parse_attempted"),
+                            failed = it.optLong("parse_failed"), skipped = it.optLong("parse_skipped"),
+                            reused = it.optLong("parse_reused"), indexed = it.optLong("docs_indexed"),
+                        )
+                    },
                 )
                 localScan = false
                 scanStartedAt = 0L

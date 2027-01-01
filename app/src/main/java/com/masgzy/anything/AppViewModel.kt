@@ -105,6 +105,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 启动自动检查只触发一次。 */
     private var autoCheckStarted = false
+    private var updateCheckJob: Job? = null
+    private var updateCheckGeneration = 0L
 
     private val autoScanGate = AutoScanGate()
     private val scanQueue = ScanQueue()
@@ -224,6 +226,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             setExcludedDirs(next.excludedDirs)
             setLogLevel(next.logLevel)
             setAutoCheckUpdates(next.autoCheckUpdates)
+            setUpdateChannel(next.updateChannel)
+        }
+        if (previous.updateChannel != next.updateChannel) {
+            // 即使 A→B→A，也不能让旧 A 请求覆盖新选择后的状态。
+            updateCheckGeneration++
+            updateCheckJob?.cancel()
+            updateCheckJob = null
+            _updateState.value = UpdateState.Idle
         }
         if (previous.autoScanOnEnter != next.autoScanOnEnter || previous.searchDirs != next.searchDirs ||
             previous.indexScope != next.indexScope || previous.excludedDirs != next.excludedDirs) {
@@ -689,7 +699,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!_settings.value.autoCheckUpdates) return
         viewModelScope.launch {
             delay(4_000)
-            if (!autoCheckSuppressed) checkForUpdates(manual = false)
+            if (!autoCheckSuppressed && _settings.value.autoCheckUpdates) checkForUpdates(manual = false)
         }
     }
 
@@ -705,10 +715,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (_updateState.value is UpdateState.Checking) return
+        val channel = _settings.value.updateChannel
+        val generation = ++updateCheckGeneration
         _updateState.value = UpdateState.Checking
-        viewModelScope.launch {
-            AppLogger.i(TAG, "update check, manual=$manual")
-            val result = runCatching { UpdateRepository.findUpdate() }
+        updateCheckJob = viewModelScope.launch {
+            AppLogger.i(TAG, "update check, manual=$manual channel=$channel")
+            val result = try {
+                Result.success(UpdateRepository.findUpdate(channel))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            if (!isActive || generation != updateCheckGeneration || channel != _settings.value.updateChannel) return@launch
             val release = result.getOrNull()
             when {
                 release != null -> {
@@ -736,6 +755,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 用户关闭更新弹窗：回 Idle 并抑制本次会话的自动弹窗（手动检查不受限）。 */
     fun dismissUpdate() {
+        updateCheckGeneration++
+        updateCheckJob?.cancel()
+        updateCheckJob = null
         _updateState.value = UpdateState.Idle
         autoCheckSuppressed = true
     }

@@ -32,6 +32,7 @@ use crate::search_page::{CancelProbe, PageRequest, PageResponse, Tab};
 use crate::types::{IngestEntry, SearchResponse, Stats, now_millis};
 use crate::walker::{self, DirRecord, FileRecord, WalkHooks};
 
+mod parse_retry;
 mod saf;
 mod staged_content;
 
@@ -102,6 +103,16 @@ pub struct EngineImpl {
     removed: AtomicI64,
     docs_found: AtomicI64,
     docs_indexed: AtomicI64,
+    walk_ms: AtomicI64,
+    parse_ms: AtomicI64,
+    finalize_ms: AtomicI64,
+    parse_attempted: AtomicI64,
+    parse_skipped: AtomicI64,
+    parse_failed: AtomicI64,
+    parse_reused: AtomicI64,
+    parse_retry: Mutex<parse_retry::ParseRetryCache>,
+    /// 提交/发布失败时强制下轮重读，独立标记跨重启保留，不能只依赖名称元数据。
+    content_needs_retry: AtomicBool,
     /// 宿主回调未送达次数（alpha23 诊断字段：Rust→Kotlin 方向 call_method
     /// 失败 —— 典型因 release 构建混淆了回调接口。随 stats.host_cb_errors 暴露）。
     host_cb_err: AtomicI64,
@@ -119,6 +130,8 @@ pub struct EngineImpl {
     /// 测试专用：置位后 run_scan 入口即 panic（验证扫描线程 catch_unwind 兑底）。
     #[cfg(test)]
     test_panic_in_run_scan: AtomicBool,
+    #[cfg(test)]
+    test_panic_before_content_commit: AtomicBool,
 }
 
 impl EngineImpl {
@@ -175,6 +188,17 @@ impl EngineImpl {
             removed: AtomicI64::new(0),
             docs_found: AtomicI64::new(0),
             docs_indexed: AtomicI64::new(0),
+            walk_ms: AtomicI64::new(0),
+            parse_ms: AtomicI64::new(0),
+            finalize_ms: AtomicI64::new(0),
+            parse_attempted: AtomicI64::new(0),
+            parse_skipped: AtomicI64::new(0),
+            parse_failed: AtomicI64::new(0),
+            parse_reused: AtomicI64::new(0),
+            parse_retry: Mutex::new(parse_retry::ParseRetryCache::load(data_dir)),
+            content_needs_retry: AtomicBool::new(
+                !data_dir.is_empty() && Path::new(data_dir).join("content-retry").exists(),
+            ),
             host_cb_err: AtomicI64::new(0),
             listener: RwLock::new(None),
             ext_parser: RwLock::new(None),
@@ -182,6 +206,8 @@ impl EngineImpl {
             scan_thread: Mutex::new(None),
             #[cfg(test)]
             test_panic_in_run_scan: AtomicBool::new(false),
+            #[cfg(test)]
+            test_panic_before_content_commit: AtomicBool::new(false),
         });
         // 秒开的关键：构造即恢复上次索引（名称/目录/外部条目快照）
         crate::persist::restore_snapshot(
@@ -214,6 +240,11 @@ impl EngineImpl {
         if let Ok(mut p) = self.ext_parser.write() {
             *p = slot;
         }
+        // 注册宿主解析器不影响内置 PDF/OOXML；保留它们跨重启的退避缓存。
+        self.parse_retry
+            .lock()
+            .unwrap()
+            .retain(|path| !is_legacy_doc_ext(&crate::textutil::ext_of(path)));
     }
 
     // ------------------------------------------------------------ 扫描
@@ -243,6 +274,9 @@ impl EngineImpl {
         self.invalidate_search_cache();
 
         let is_full = opt.mode == "full";
+        if is_full {
+            self.parse_retry.lock().unwrap().clear();
+        }
         self.first_build.store(
             opt.changes.is_none() && self.names.count() == 0,
             Ordering::Relaxed,
@@ -278,6 +312,7 @@ impl EngineImpl {
                     engine_for_run.run_scan(opt)
                 }));
                 if result.is_err() {
+                    engine.mark_content_retry();
                     engine.incomplete_scan.store(true, Ordering::Release);
                     engine.snapshot_dirty.store(true, Ordering::Release);
                     engine.scanning.store(false, Ordering::Release);
@@ -410,6 +445,7 @@ impl EngineImpl {
         };
 
         // walker 直接借用引擎的 cancel 标志（取消语义与 Go 同源）
+        let walk_start = Instant::now();
         let cancelled = {
             let cancel_ref: &AtomicBool = &self.cancel;
             walker::traverse_filtered(
@@ -421,17 +457,57 @@ impl EngineImpl {
                 &opt.exclude_dirs,
             )
         };
+        self.walk_ms
+            .store(walk_start.elapsed().as_millis() as i64, Ordering::Relaxed);
 
-        // 跨目录攒成一次 tantivy commit，空文件/超限文件也必须撤销旧正文。
+        // 一个扫描事务：空文件/超限文件删除旧正文与已解析文档只提交一次。
+        let parse_start = Instant::now();
         let stale = stale.into_inner().unwrap();
-        if !stale.is_empty() {
-            self.content.remove_batch(&stale);
+        let docs = pool.pending();
+        let mut committed = true;
+        if docs != 0 || !stale.is_empty() {
+            let result = self.content.with_scan_writer(|scan| {
+                let _ = scan.remove_batch(&stale);
+                if docs != 0 {
+                    pool.run_with_writer(parse_workers_for(workers).min(docs), scan);
+                }
+                #[cfg(test)]
+                if self
+                    .test_panic_before_content_commit
+                    .load(Ordering::Relaxed)
+                {
+                    panic!("injected: parse transaction panic");
+                }
+            });
+            match result {
+                Ok(((), n)) => {
+                    self.docs_indexed_add(n);
+                }
+                Err(error) => {
+                    committed = false;
+                    self.mark_content_retry();
+                    self.notify_error(
+                        "index",
+                        &format!("core: 正文索引提交失败，将在下次更新重试: {error}"),
+                    );
+                }
+            }
         }
-        let docs = self.docs_found.load(Ordering::Relaxed) as usize;
-        if docs != 0 {
-            pool.run(parse_workers_for(workers).min(docs));
-        }
+        self.parse_ms
+            .store(parse_start.elapsed().as_millis() as i64, Ordering::Relaxed);
+        let finalize_start = Instant::now();
         let cancelled = cancelled || self.is_cancelled();
+        if committed && !partial && !cancelled && !read_error.load(Ordering::Relaxed) {
+            self.content_needs_retry.store(false, Ordering::Release);
+            if !self.data_dir.is_empty() {
+                let marker = Path::new(&self.data_dir).join("content-retry");
+                if let Err(error) = std::fs::remove_file(&marker)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    self.notify_error("index", &format!("core: 无法清除正文重试标记: {error}"));
+                }
+            }
+        }
         let mut changed = dirs_changed.load(Ordering::Relaxed);
         if partial {
             if !cancelled && !read_error.load(Ordering::Relaxed) {
@@ -452,6 +528,14 @@ impl EngineImpl {
             self.content.remove_missing(&self.names);
             self.removed.store(removed as i64, Ordering::Relaxed);
         }
+        self.parse_retry
+            .lock()
+            .unwrap()
+            .retain(|path| self.names.contains(path));
+        self.finalize_ms.store(
+            finalize_start.elapsed().as_millis() as i64,
+            Ordering::Relaxed,
+        );
         self.finish_scan(incremental, cancelled, changed, partial);
     }
 
@@ -488,6 +572,14 @@ impl EngineImpl {
         dirs_changed: bool,
         partial: bool,
     ) {
+        if let Err(error) = self
+            .parse_retry
+            .lock()
+            .unwrap()
+            .save_if_dirty(&self.data_dir)
+        {
+            self.notify_error("index", &format!("core: 文档重试缓存保存失败: {error}"));
+        }
         self.invalidate_search_cache(); // 收尾清理后，旧结果一律失效
         // 零变化增量轮跳过落盘（alpha30，对标原版"更新不写盘"语义）：
         // 无新增/更新/删除/补解析且非首建时，快照与上一轮逐字节一致，
@@ -557,17 +649,31 @@ impl EngineImpl {
             if !is_doc_ext(ext) {
                 continue;
             }
+            self.docs_found.fetch_add(1, Ordering::Relaxed);
             let parsable = f.size > 0 && f.size <= MAX_PARSE_SIZE as u64;
+            let explicit = explicit_changes.contains(&f.path);
             if incremental && self.content.has(&f.path) {
                 // 明确收到文件写入事件时，即使大小和毫秒时间戳碰巧没变也重读正文。
-                if change == Change::Unchanged && parsable && !explicit_changes.contains(&f.path) {
+                if change == Change::Unchanged
+                    && parsable
+                    && !explicit
+                    && !self.content_needs_retry.load(Ordering::Acquire)
+                {
+                    self.parse_reused.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 stale.lock().unwrap().push(f.path.clone());
             }
-            self.docs_found.fetch_add(1, Ordering::Relaxed);
             if parsable {
-                pool.enqueue(&f.path, ext);
+                let mut retry = self.parse_retry.lock().unwrap();
+                if change != Change::Unchanged || explicit || !incremental {
+                    retry.remove(&f.path);
+                } else if retry.should_skip(&f.path, f.size, f.mtime, now_millis()) {
+                    self.parse_skipped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                drop(retry);
+                pool.enqueue(&f.path, ext, f.size, f.mtime);
             }
         }
         if incremental {
@@ -583,6 +689,23 @@ impl EngineImpl {
         self.removed.store(0, Ordering::Relaxed);
         self.docs_found.store(0, Ordering::Relaxed);
         self.docs_indexed.store(0, Ordering::Relaxed);
+        self.walk_ms.store(0, Ordering::Relaxed);
+        self.parse_ms.store(0, Ordering::Relaxed);
+        self.finalize_ms.store(0, Ordering::Relaxed);
+        self.parse_attempted.store(0, Ordering::Relaxed);
+        self.parse_skipped.store(0, Ordering::Relaxed);
+        self.parse_failed.store(0, Ordering::Relaxed);
+        self.parse_reused.store(0, Ordering::Relaxed);
+    }
+
+    fn mark_content_retry(&self) {
+        self.content_needs_retry.store(true, Ordering::Release);
+        if !self.data_dir.is_empty()
+            && let Err(error) =
+                std::fs::write(Path::new(&self.data_dir).join("content-retry"), b"1")
+        {
+            self.notify_error("index", &format!("core: 无法保存正文重试标记: {error}"));
+        }
     }
 
     /// 请求取消当前扫描（异步生效）。
@@ -1113,6 +1236,13 @@ impl EngineImpl {
             } else {
                 0
             },
+            walk_ms: self.walk_ms.load(Ordering::Relaxed),
+            parse_ms: self.parse_ms.load(Ordering::Relaxed),
+            finalize_ms: self.finalize_ms.load(Ordering::Relaxed),
+            parse_attempted: self.parse_attempted.load(Ordering::Relaxed),
+            parse_skipped: self.parse_skipped.load(Ordering::Relaxed),
+            parse_failed: self.parse_failed.load(Ordering::Relaxed),
+            parse_reused: self.parse_reused.load(Ordering::Relaxed),
             cancelled,
             first_build: self.first_build.load(Ordering::Relaxed),
             finished_at: crate::types::rfc3339_now(),
@@ -1129,14 +1259,34 @@ impl EngineImpl {
         serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// 测试/解析流水线辅助：全文批量入库并计数。
-    pub(crate) fn content_add_batch(&self, docs: &[(String, String)]) -> usize {
-        self.content.add_batch(docs)
+    #[cfg(test)]
+    pub(crate) fn with_parse_writer<R>(
+        &self,
+        f: impl FnOnce(&crate::fts::ScanWriter<'_>) -> R,
+    ) -> EngineResult<(R, usize)> {
+        self.content.with_scan_writer(f)
+    }
+
+    pub(crate) fn notify_parse_progress(&self) {
+        self.notify_progress("index", self.parse_attempted.load(Ordering::Relaxed));
     }
 
     /// 解析流水线辅助：docs_indexed 计数加 n 并返回新值。
     pub(crate) fn docs_indexed_add(&self, n: usize) -> i64 {
         self.docs_indexed.fetch_add(n as i64, Ordering::Relaxed) + n as i64
+    }
+
+    pub(crate) fn record_parse_result(&self, task: &crate::parsequeue::ParseTask, success: bool) {
+        self.parse_attempted.fetch_add(1, Ordering::Relaxed);
+        let mut retry = self.parse_retry.lock().unwrap();
+        if success {
+            retry.remove(&task.path);
+        } else {
+            self.parse_failed.fetch_add(1, Ordering::Relaxed);
+            if !self.is_cancelled() {
+                retry.record_failure(&task.path, task.size, task.mtime, now_millis());
+            }
+        }
     }
 
     /// 测试辅助：当前 docs_indexed。
@@ -1276,6 +1426,123 @@ mod tests {
         zw.write_all(format!("<w:p><w:t>{text}</w:t></w:p>").as_bytes())
             .unwrap();
         zw.finish().unwrap();
+    }
+
+    #[test]
+    fn failed_documents_back_off_but_changes_explicit_events_and_full_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("tree");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("broken.docx");
+        std::fs::write(&path, b"not a zip").unwrap();
+        let e = EngineImpl::new(2, data.to_str().unwrap()).unwrap();
+        let scan = |args: serde_json::Value| {
+            e.start_scan(&args.to_string()).unwrap();
+            assert!(!wait_idle(&e));
+            e.current_stats(false)
+        };
+        let first = scan(serde_json::json!({"roots":[root],"mode":"full"}));
+        assert_eq!(
+            (first.docs_found, first.parse_attempted, first.parse_failed),
+            (1, 1, 1)
+        );
+        let unchanged = scan(serde_json::json!({"roots":[root]}));
+        assert_eq!(
+            (
+                unchanged.parse_attempted,
+                unchanged.parse_skipped,
+                unchanged.docs_indexed
+            ),
+            (0, 1, 0)
+        );
+        let explicit = scan(serde_json::json!({"roots":[root],"changes":[path]}));
+        assert_eq!((explicit.parse_attempted, explicit.parse_failed), (1, 1));
+        let full = scan(serde_json::json!({"roots":[root],"mode":"full"}));
+        assert_eq!(full.parse_attempted, 1);
+        write_docx(&path, "修复后的正文");
+        let repaired = scan(serde_json::json!({"roots":[root]}));
+        assert_eq!(
+            (
+                repaired.parse_attempted,
+                repaired.docs_indexed,
+                repaired.parse_failed
+            ),
+            (1, 1, 0)
+        );
+        let reused = scan(serde_json::json!({"roots":[root]}));
+        assert_eq!(
+            (
+                reused.docs_found,
+                reused.parse_attempted,
+                reused.parse_reused
+            ),
+            (1, 0, 1)
+        );
+        e.close();
+    }
+
+    #[test]
+    fn builtin_failure_cache_survives_restart_and_host_parser_registration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tree");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("broken.pdf"), b"invalid pdf").unwrap();
+        let options = serde_json::json!({"roots":[root]}).to_string();
+        let first = EngineImpl::new(1, data.to_str().unwrap()).unwrap();
+        first.start_scan(&options).unwrap();
+        assert!(!wait_idle(&first));
+        assert_eq!(first.current_stats(false).parse_failed, 1);
+        first.close();
+        let next = EngineImpl::new(1, data.to_str().unwrap()).unwrap();
+        next.set_external_parser(None);
+        next.start_scan(&options).unwrap();
+        assert!(!wait_idle(&next));
+        let stats = next.current_stats(false);
+        assert_eq!((stats.parse_attempted, stats.parse_skipped), (0, 1));
+        next.close();
+    }
+
+    #[test]
+    fn transaction_panic_retries_existing_content_in_process_and_after_restart() {
+        for restart in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("tree");
+            let data = tmp.path().join("data");
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join("memo.docx");
+            write_docx(&path, "旧内容");
+            let options = serde_json::json!({"roots":[root]}).to_string();
+            let e = EngineImpl::new(2, data.to_str().unwrap()).unwrap();
+            e.start_scan(&options).unwrap();
+            assert!(!wait_idle(&e));
+            assert_eq!(e.current_stats(false).docs_indexed, 1);
+            write_docx(&path, "更新后的完全不同正文");
+            e.test_panic_before_content_commit
+                .store(true, Ordering::Relaxed);
+            e.start_scan(&options).unwrap();
+            assert!(!wait_idle(&e));
+            assert!(e.content_needs_retry.load(Ordering::Acquire));
+            assert!(data.join("content-retry").exists());
+            e.test_panic_before_content_commit
+                .store(false, Ordering::Relaxed);
+            let e = if restart {
+                e.close();
+                EngineImpl::new(2, data.to_str().unwrap()).unwrap()
+            } else {
+                e
+            };
+            e.start_scan(&options).unwrap();
+            assert!(!wait_idle(&e));
+            assert_eq!(e.current_stats(false).docs_indexed, 1);
+            let result = e.search("更新后的完全不同正文", 10).unwrap();
+            let result: crate::types::SearchResponse = serde_json::from_str(&result).unwrap();
+            assert_eq!(result.total_content, 1);
+            assert!(!e.content_needs_retry.load(Ordering::Acquire));
+            assert!(!data.join("content-retry").exists());
+            e.close();
+        }
     }
 
     #[test]
