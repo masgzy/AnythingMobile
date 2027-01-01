@@ -2,6 +2,7 @@ package com.masgzy.anything
 
 import androidx.test.platform.app.InstrumentationRegistry
 import com.masgzy.anything.data.EngineBenchmarkSize
+import com.masgzy.anything.data.benchmarkSearchArguments
 import com.masgzy.anything.data.runAndroidEngineBenchmark
 import com.masgzy.anything.rust.RustEngine
 import kotlinx.coroutines.runBlocking
@@ -14,6 +15,28 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Runs inside Android, not Ubuntu/JVM: validates the packaged JNI and actual filesystem/parser. */
 class EngineBenchmarkAndroidTest {
+    @Test fun benchmarkSearchPayloadIsAcceptedByRealNativeEngine() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = File(context.cacheDir, "benchmark-search-contract-${UUID.randomUUID()}")
+        check(directory.mkdir())
+        val handle = RustEngine.newEngine(1, directory.absolutePath)
+        try {
+            check(handle != 0L)
+            for (content in listOf(false, true)) {
+                val request = JSONObject(benchmarkSearchArguments("安卓\"\\\n基准", content))
+                assertEquals("ORIGINAL", request.getString("sort"))
+                assertEquals(0, request.getJSONArray("extensions").length())
+                val response = RustEngine.searchPageCancellable(handle, request.toString(), AtomicBoolean(false))
+                val page = JSONObject(checkNotNull(response))
+                assertEquals(0, page.getJSONArray("hits").length())
+                assertEquals(0L, page.getLong("total"))
+            }
+        } finally {
+            RustEngine.close(handle)
+            assertTrue(directory.deleteRecursively())
+        }
+    }
+
     @Test fun realJniBenchmarkUsesPrivateHandleAndLeavesAnotherLiveIndexUntouched() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val sentinelDirectory = File(context.cacheDir, "benchmark-sentinel-${UUID.randomUUID()}")

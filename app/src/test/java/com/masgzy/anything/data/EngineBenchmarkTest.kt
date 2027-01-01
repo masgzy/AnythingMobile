@@ -24,6 +24,21 @@ class EngineBenchmarkTest {
         assertThrows(IllegalArgumentException::class.java) { BenchmarkLatency.of(emptyList()) }
     }
 
+    @Test fun searchArgumentsUseCaseSensitiveNativeWireNames() {
+        val query = "安卓基准正文\"\\\n"
+        for (content in listOf(false, true)) {
+            val arguments = benchmarkSearchArguments(query, content)
+            assertEquals(query, arguments["query"])
+            assertEquals(if (content) "content" else "name", arguments["tab"])
+            // Rust SortKey uses SCREAMING_SNAKE_CASE; lowercase `original` is invalid.
+            assertEquals("ORIGINAL", arguments["sort"])
+            assertEquals(false, arguments["descending"])
+            assertEquals(emptyList<String>(), arguments["extensions"])
+            assertEquals(0, arguments["offset"])
+            assertEquals(50, arguments["limit"])
+        }
+    }
+
     @Test fun generatesOfficeZipWithExpectedContentAndNoUserInput() {
         val entries = mutableMapOf<String, String>()
         ZipInputStream(ByteArrayInputStream(benchmarkDocx(7))).use { zip ->

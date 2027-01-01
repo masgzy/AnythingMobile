@@ -36,6 +36,17 @@ internal data class BenchmarkScanStats(
 
 internal data class BenchmarkSearchResult(val returned: Int, val total: Long, val exact: Boolean)
 
+/** Keep the benchmark on the same case-sensitive JNI wire enums as production search. */
+internal fun benchmarkSearchArguments(query: String, content: Boolean): Map<String, Any> = linkedMapOf(
+    "query" to query,
+    "tab" to (if (content) SearchTab.CONTENT else SearchTab.NAME).wireName,
+    "sort" to SearchSortKey.ORIGINAL.name,
+    "descending" to false,
+    "extensions" to emptyList<String>(),
+    "offset" to 0,
+    "limit" to 50,
+)
+
 /** All methods refer to one privately owned handle. No EngineRepository dependency is allowed. */
 internal interface BenchmarkEngine {
     val version: String

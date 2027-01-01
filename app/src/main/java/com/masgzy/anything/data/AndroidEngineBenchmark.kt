@@ -100,9 +100,7 @@ private class AndroidBenchmarkEngine(indexDirectory: File) : BenchmarkEngine {
     override fun extract(name: String, bytes: ByteArray): String = RustEngine.extractDoc(handle, name, bytes)
 
     override fun search(query: String, content: Boolean, cancelled: AtomicBoolean): BenchmarkSearchResult {
-        val request = JSONObject().put("query", query).put("tab", if (content) "content" else "name")
-            .put("sort", "original").put("descending", false).put("extensions", JSONArray())
-            .put("offset", 0).put("limit", 50).toString()
+        val request = JSONObject(benchmarkSearchArguments(query, content)).toString()
         val response = RustEngine.searchPageCancellable(handle, request, cancelled)
             ?: throw CancellationException("查询已取消")
         val json = JSONObject(response)
