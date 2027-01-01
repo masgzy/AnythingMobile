@@ -7,23 +7,42 @@ name: Android Emulator
 # 虚拟化）启动 x86_64 模拟器（默认 API 31，可手动选 API 27）-> 授权存储 -> 启动冒烟（进程存活
 # + logcat 无崩溃指纹 + 截图）-> 独立 JNI 引擎性能测试 -> 其余仪器化测试。
 #
-# 触发策略：仅当代码/构建脚本/workflow 本身变动才跑（改 README 不浪费
-# 15 分钟模拟机时）；随时可 workflow_dispatch 手动点跑。
+# 网站/文档不触发；CI 维护只跑轻量变更判定，不打包、不启动模拟器。
+# 应用有效输入变更才跑完整测试；workflow_dispatch 可强制点跑。
 on:
   push:
     branches: [main]
     paths:
       - "app/**"
       - "engine/**"
-      - "gradle/wrapper/**"
+      - "gradle/**"
+      - "buildSrc/**"
+      - "build-logic/**"
       - "*.gradle.kts"
-      - ".github/workflows/emulator.yml"
-      - ".github/scripts/**"
+      - "gradle.properties"
+      - "gradlew*"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - ".github/**"
+      - "!.github/workflows/website.yml"
   pull_request:
-    paths-ignore:
-      - 'website/**'
-      - 'website-preview.html'
-      - '.github/workflows/website.yml'
+    paths:
+      - 'app/**'
+      - 'engine/**'
+      - 'gradle/**'
+      - 'buildSrc/**'
+      - 'build-logic/**'
+      - '*.gradle.kts'
+      - 'gradle.properties'
+      - 'gradlew*'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain*'
+      - '.github/**'
+      - '!.github/workflows/website.yml'
   workflow_dispatch:
     inputs:
       api_level:
@@ -51,8 +70,23 @@ env:
   ENGINE_BENCHMARK_SIZE: ${{ inputs.engine_benchmark_size || 'standard' }}
 
 jobs:
+  changes:
+    name: 应用输入判定（不打包）
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      application: ${{ steps.changes.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/app-changes
+        id: changes
+
   emulator-smoke:
     name: 模拟器冒烟 + 引擎性能 + 仪器化测试
+    needs: changes
+    if: needs.changes.outputs.application == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
@@ -68,25 +102,18 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # 与 ci.yml 相同 key：两个 workflow 共享同一份 Gradle 缓存
-      - name: Gradle 依赖缓存
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: gradle-${{ runner.os }}-
+      - name: Gradle 依赖与任务输出缓存
+        uses: ./.github/actions/gradle-cache
 
       # 与 ci.yml 同款：wrapper jar 校验（审计 V-7）
       - name: Gradle Wrapper 校验
         uses: gradle/actions/wrapper-validation@v6
 
       # .so 直接输出到 app/src/main/jniLibs/<abi>/（AGP 自动打包进 debug APK）
-      - name: 构建 Rust 引擎 .so（cargo-ndk 三 ABI + 16KB 对齐校验）
-        run: |
-          chmod +x engine/build-so.sh
-          ./engine/build-so.sh
+      - name: 复用或构建 Rust 引擎 .so（三 ABI + 16KB 校验）
+        uses: ./.github/actions/rust-libs
+        with:
+          write-cache: 'true'
 
       # 先总是构建 Debug 供对照。主分支额外构建独立 .ci 包，模拟器主烟测使用 .ci 包。
       - name: 构建 Debug APK

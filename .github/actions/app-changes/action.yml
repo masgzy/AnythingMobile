@@ -1,0 +1,13 @@
+name: Detect application changes
+description: Detect Android/Rust build inputs without building or accessing tokens; uncertain baselines build conservatively.
+outputs:
+  changed:
+    description: "'true' for application changes, manual dispatch, or an unavailable comparison; otherwise 'false'"
+    value: ${{ steps.detect.outputs.changed }}
+runs:
+  using: composite
+  steps:
+    - name: Compare application inputs
+      id: detect
+      shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/../../scripts/app_changes.py" --repo "$GITHUB_WORKSPACE"

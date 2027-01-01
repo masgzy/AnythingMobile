@@ -1,0 +1,41 @@
+name: Rust host checks
+description: Cache compiler-compatible host outputs and always run formatting, clippy and tests
+runs:
+  using: composite
+  steps:
+    - name: Install host Rust tools
+      shell: bash
+      run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+    - name: Identify host toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        fingerprint=$( { rustc +stable -Vv; cargo +stable -Vv; } | sha256sum)
+        echo "hash=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@v6
+      id: cache
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          ${{ runner.temp }}/anything-host-target
+        # Do not keep using an immutable Cargo.lock-only entry after source edits.
+        key: rust-host-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('engine/**', '.cargo/**', 'rust-toolchain*', '.github/actions/rust-checks/**') }}
+        restore-keys: rust-host-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-
+    - name: Check and test Rust engine
+      shell: bash
+      env:
+        CARGO_TARGET_DIR: ${{ runner.temp }}/anything-host-target
+      run: |
+        cd engine
+        cargo +stable fmt --check
+        cargo +stable clippy --locked --all-targets -- -D warnings
+        cargo +stable test --locked
+    - uses: actions/cache/save@v6
+      if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          ${{ runner.temp }}/anything-host-target
+        key: ${{ steps.cache.outputs.cache-primary-key }}

@@ -1,0 +1,12 @@
+name: Gradle build cache
+description: Restore dependency and cacheable task outputs without caching signing files or APKs
+runs:
+  using: composite
+  steps:
+    - uses: gradle/actions/setup-gradle@v6
+      with:
+        # Only trusted main jobs write shared state; PRs and release tags read it.
+        cache-read-only: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
+        # Deliberately no configuration-cache encryption key or build-scan upload.
+        build-scan-publish: 'false'
+        dependency-graph: disabled

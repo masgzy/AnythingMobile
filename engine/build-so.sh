@@ -23,6 +23,33 @@
 # ============================================================
 set -euo pipefail
 
+# 此模式与 CI 的指纹计算共用同一 NDK 解析，不安装工具、不创建输出目录。
+# 显式路径无效时必须报错，不能悄悄改用另一个版本。
+resolve_ndk() {
+  local selected="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-}}}"
+  local d
+  if [ -z "$selected" ]; then
+    for d in "${ANDROID_HOME:-/nonexistent}/ndk/"* /usr/local/lib/android/sdk/ndk/* "$HOME/Android/Sdk/ndk/"* "$HOME/Library/Android/sdk/ndk/"*; do
+      [ -d "$d" ] && selected="$d" && break
+    done
+  fi
+  [ -n "$selected" ] && [ -f "$selected/source.properties" ] || {
+    echo "错误: 未找到有效 Android NDK，请设置 ANDROID_NDK_HOME" >&2; return 1;
+  }
+  # cargo-ndk 会优先在给定路径下再查找版本目录；拒绝这种有歧义的根目录，
+  # 防止指纹读取父目录 revision、cargo-ndk 实际却使用子目录的 NDK。
+  for d in "$selected/"*; do
+    if [ -d "$d" ] && [[ "${d##*/}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-].*)?$ ]]; then
+      echo "错误: NDK 路径包含嵌套版本目录，请指定唯一 NDK 根目录: $selected" >&2; return 1;
+    fi
+  done
+  (cd "$selected" && pwd -P)
+}
+if [ "${1:-}" = "--print-ndk" ]; then
+  resolve_ndk
+  exit
+fi
+
 # 输出目录先解析为绝对路径（脚本随后会 cd 到 engine/）。
 # 相对路径一律相对"脚本所在目录"解析，与调用方 CWD 无关：
 #   ./engine/build-so.sh            → <repo>/app/src/main/jniLibs
@@ -38,22 +65,22 @@ cd "$SCRIPT_DIR"
 # ---- 环境检查 ----
 command -v cargo >/dev/null 2>&1 || { echo "错误: 未安装 Rust (cargo 不在 PATH)"; exit 1; }
 
-if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
-  export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-fi
-if [ -z "${ANDROID_NDK_HOME:-}" ]; then
-  # 尝试常见默认路径（GitHub Actions ubuntu runner / 本地常见布局）
-  for d in "$ANDROID_HOME/ndk/"* /usr/local/lib/android/sdk/ndk/* "$HOME/Android/Sdk/ndk/"* "$HOME/Library/Android/sdk/ndk/"*; do
-    [ -d "$d" ] && export ANDROID_NDK_HOME="$d" && break
-  done
-fi
-[ -n "${ANDROID_NDK_HOME:-}" ] || { echo "错误: 未找到 Android NDK，请设置 ANDROID_NDK_HOME"; exit 1; }
+ANDROID_NDK_HOME="$(resolve_ndk)"
+export ANDROID_NDK_HOME
+# cargo-ndk 和依赖构建脚本都只看到同一个已解析 NDK。
+export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+export ANDROID_NDK_PATH="$ANDROID_NDK_HOME"
+export NDK_HOME="$ANDROID_NDK_HOME"
 echo "NDK: $ANDROID_NDK_HOME"
 echo "输出: $OUTPUT_DIR"
 
-command -v cargo-ndk >/dev/null 2>&1 || {
-  echo "安装 cargo-ndk..."
-  cargo install cargo-ndk --locked
+# 已确认发布且未撤回：https://crates.io/api/v1/crates/cargo-ndk/4.1.2
+if ! command -v cargo-ndk >/dev/null 2>&1 || [ "$(cargo ndk --version)" != 'cargo-ndk 4.1.2' ]; then
+  echo "安装 cargo-ndk 4.1.2..."
+  cargo install cargo-ndk --version '=4.1.2' --locked --force
+fi
+[ "$(cargo ndk --version)" = 'cargo-ndk 4.1.2' ] || {
+  echo "错误: PATH 中的 cargo-ndk 不是要求的 4.1.2"; exit 1;
 }
 
 # rustup 目标（幂等）
@@ -67,7 +94,7 @@ mkdir -p "$OUTPUT_DIR"
 
 cargo ndk -o "$OUTPUT_DIR" \
   -t arm64-v8a -t armeabi-v7a -t x86_64 \
-  --platform 24 build --release
+  --platform 24 build --release --locked
 
 echo
 echo "✅ 生成完成:"
@@ -96,7 +123,8 @@ for abi in "${ABIS[@]}"; do
   echo "  [$abi]"
   # 取 LOAD 行的 align 列（最后一列），必须全部 >= 0x4000
   # 注：bash 算术上下文直接识别 0x 前缀十六进制，无需 16# 基数语法
-  ALIGNS=$("$READER" -l "$so" | grep -E 'LOAD' | awk '{print $NF}')
+  ALIGNS=$("$READER" -lW "$so" | grep -E 'LOAD' | awk '{print $NF}')
+  [ -n "$ALIGNS" ] || { echo "缺少 ELF LOAD 段: $so"; exit 1; }
   for a in $ALIGNS; do
     echo "    align=$a"
     if (( a < 0x4000 )); then

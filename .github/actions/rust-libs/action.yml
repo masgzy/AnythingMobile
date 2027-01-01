@@ -1,0 +1,132 @@
+name: Exact Rust Android libraries
+description: Reuse only verified three-ABI Rust libraries with an exact build-input fingerprint
+inputs:
+  write-cache:
+    description: "Allow saving on a trusted main-branch build (PRs/tags/other branches always read-only)"
+    required: false
+    default: 'false'
+outputs:
+  cache-key:
+    description: Exact Rust build-input cache key
+    value: ${{ steps.fingerprint.outputs.cache-key }}
+  cache-hit:
+    description: "true only when all three cached libraries passed validation and compilation was skipped"
+    value: ${{ steps.verify.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Select actual stable Rust toolchain
+      shell: bash
+      env:
+        RUSTUP_TOOLCHAIN: stable
+        CARGO_INCREMENTAL: '0'
+        CARGO_TERM_COLOR: always
+      run: |
+        set -euo pipefail
+        rustup toolchain install stable --profile minimal --no-self-update
+        # Normalize dtolnay/rust-toolchain defaults so release/CI/emulator share keys.
+        printf 'RUSTUP_TOOLCHAIN=stable\nCARGO_INCREMENTAL=0\nCARGO_TERM_COLOR=always\n' >> "$GITHUB_ENV"
+        # Prevent a configured alternate compiler/wrapper from differing from -Vv.
+        printf 'RUSTC=rustc\nRUSTC_WRAPPER=\nRUSTC_WORKSPACE_WRAPPER=\n' >> "$GITHUB_ENV"
+        printf 'CARGO_HOME=%s\n' "${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_ENV"
+        rustc -Vv
+        cargo -Vv
+        # build-so.sh enforces cargo-ndk 4.1.2 on a miss. Hits need no cargo install.
+        # Published and not yanked: https://crates.io/api/v1/crates/cargo-ndk/4.1.2
+
+    - name: Resolve the exact NDK used by build-so.sh
+      shell: bash
+      run: |
+        set -euo pipefail
+        ndk="$(bash engine/build-so.sh --print-ndk)"
+        printf 'ANDROID_NDK_HOME=%s\nANDROID_NDK_ROOT=%s\n' "$ndk" "$ndk" >> "$GITHUB_ENV"
+        printf 'ANDROID_NDK_PATH=%s\nNDK_HOME=%s\n' "$ndk" "$ndk" >> "$GITHUB_ENV"
+        echo "Rust libraries NDK: $ndk"
+
+    - name: Fingerprint complete Rust build inputs
+      id: fingerprint
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 .github/scripts/rust_cache.py fingerprint \
+          --root "$GITHUB_WORKSPACE" --ndk "$ANDROID_NDK_HOME" >> "$GITHUB_OUTPUT"
+        # Fixed paths are essential: actions/cache also versions the path list.
+        python3 .github/scripts/rust_cache.py prepare --directory "$GITHUB_WORKSPACE/.rust-libs-cache"
+
+    - name: Restore exact Rust library cache (no restore-keys)
+      id: restore
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          .rust-libs-cache/arm64-v8a/libanything.so
+          .rust-libs-cache/armeabi-v7a/libanything.so
+          .rust-libs-cache/x86_64/libanything.so
+          .rust-libs-cache/manifest.json
+        key: ${{ steps.fingerprint.outputs.cache-key }}
+
+    - name: Validate cached libraries before installing
+      id: verify
+      shell: bash
+      env:
+        EXACT_HIT: ${{ steps.restore.outputs.cache-hit }}
+        FINGERPRINT: ${{ steps.fingerprint.outputs.fingerprint }}
+      run: |
+        set -euo pipefail
+        if [ "$EXACT_HIT" = 'true' ] && python3 .github/scripts/rust_cache.py verify \
+            --directory "$GITHUB_WORKSPACE/.rust-libs-cache" --fingerprint "$FINGERPRINT" \
+            --install "$GITHUB_WORKSPACE/app/src/main/jniLibs"; then
+          echo 'cache-hit=true' >> "$GITHUB_OUTPUT"
+          echo 'Rust libraries: exact verified cache hit; skipping Rust compilation.'
+        else
+          echo 'cache-hit=false' >> "$GITHUB_OUTPUT"
+          echo 'Rust libraries: cache missing, non-exact, or invalid; rebuilding all three ABIs.'
+          python3 .github/scripts/rust_cache.py prepare --directory "$GITHUB_WORKSPACE/.rust-libs-cache"
+        fi
+
+    - name: Build and validate three Android ABI libraries
+      if: steps.verify.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        FINGERPRINT: ${{ steps.fingerprint.outputs.fingerprint }}
+      run: |
+        set -euo pipefail
+        # Build into a fresh directory, never over restored/untrusted files.
+        build_dir="$(mktemp -d "$RUNNER_TEMP/anything-rust-build.XXXXXX")"
+        bash engine/build-so.sh "$build_dir"
+        python3 .github/scripts/rust_cache.py stage --source "$build_dir" \
+          --directory "$GITHUB_WORKSPACE/.rust-libs-cache" --fingerprint "$FINGERPRINT"
+        python3 .github/scripts/rust_cache.py verify \
+          --directory "$GITHUB_WORKSPACE/.rust-libs-cache" --fingerprint "$FINGERPRINT" \
+          --install "$GITHUB_WORKSPACE/app/src/main/jniLibs"
+
+    - name: Reject build inputs changed during compilation
+      if: steps.verify.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        FINGERPRINT: ${{ steps.fingerprint.outputs.fingerprint }}
+        CACHE_KEY: ${{ steps.fingerprint.outputs.cache-key }}
+      run: |
+        set -euo pipefail
+        current="$(python3 .github/scripts/rust_cache.py fingerprint --root "$GITHUB_WORKSPACE" --ndk "$ANDROID_NDK_HOME")"
+        expected="$(printf 'fingerprint=%s\ncache-key=%s' "$FINGERPRINT" "$CACHE_KEY")"
+        if [ "$current" != "$expected" ]; then
+          echo '::error::Rust build inputs changed during compilation; refusing to save an inexact cache.'
+          exit 1
+        fi
+
+    - name: Save verified Rust libraries from trusted main only
+      # No post-job auto-save: PRs, tags and feature branches cannot populate this cache.
+      # A corrupt immutable exact entry cannot be repaired by save; build still succeeds.
+      if: >-
+        success() && inputs.write-cache == 'true' &&
+        github.ref == 'refs/heads/main' &&
+        (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        steps.restore.outputs.cache-hit != 'true' && steps.verify.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          .rust-libs-cache/arm64-v8a/libanything.so
+          .rust-libs-cache/armeabi-v7a/libanything.so
+          .rust-libs-cache/x86_64/libanything.so
+          .rust-libs-cache/manifest.json
+        key: ${{ steps.fingerprint.outputs.cache-key }}

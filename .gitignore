@@ -37,3 +37,8 @@ engine/target/
 # cargo-ndk 产物（由 build-so.sh / CI 生成，不入库）
 engine/dist/
 app/src/main/jniLibs/
+
+# Verified native-library cache staging and rejected cache quarantine
+.rust-libs-cache/
+.rust-libs-cache.rejected-*/
+__pycache__/
