@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://anything.996855.xyz/sitemap.xml

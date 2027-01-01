@@ -3,7 +3,15 @@ name: Android CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'website/**'
+      - 'website-preview.html'
+      - '.github/workflows/website.yml'
   pull_request:
+    paths-ignore:
+      - 'website/**'
+      - 'website-preview.html'
+      - '.github/workflows/website.yml'
   workflow_dispatch:
 
 permissions:

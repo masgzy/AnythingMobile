@@ -20,6 +20,10 @@ on:
       - ".github/workflows/emulator.yml"
       - ".github/scripts/**"
   pull_request:
+    paths-ignore:
+      - 'website/**'
+      - 'website-preview.html'
+      - '.github/workflows/website.yml'
   workflow_dispatch:
     inputs:
       api_level:

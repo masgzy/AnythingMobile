@@ -1,0 +1,94 @@
+name: Website
+
+# Site-only changes never need an Android build. Publishing is deliberately
+# manual until the owner has enabled Pages and configured/verified the domain.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'website/**'
+      - '.github/workflows/website.yml'
+  pull_request:
+    paths:
+      - 'website/**'
+      - '.github/workflows/website.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '发布到 GitHub Pages（需先设置 Pages、自定义域名和 DNS）'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and check website
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: website-check-${{ github.ref }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Type checks, unit tests, production build and local links
+        run: npm run check
+      - name: Install browser for website checks
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Desktop and mobile browser checks
+        run: npm run test:e2e
+      - name: Upload static website preview
+        uses: actions/upload-artifact@v7
+        with:
+          name: anything-website
+          path: website/.vitepress/dist/
+          include-hidden-files: true
+          retention-days: 7
+      - name: Upload browser diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: website-browser-diagnostics
+          path: |
+            website/test-results/
+            website/playwright-report/
+          retention-days: 7
+      - name: Upload Pages artifact only for an explicit publish request
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: website/.vitepress/dist/
+
+  deploy:
+    name: Publish website (manual only)
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Read existing Pages configuration
+        uses: actions/configure-pages@v5
+      - name: Deploy the checked static site
+        id: deployment
+        uses: actions/deploy-pages@v4
