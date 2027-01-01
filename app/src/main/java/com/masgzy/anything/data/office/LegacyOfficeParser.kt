@@ -69,7 +69,7 @@ internal object Bin {
     fun i32(b: ByteArray, off: Int): Int = u16(b, off) or (u16(b, off + 2) shl 16)
 }
 
-/** 按指定码页解码，非法字节替换为 U+FFFD（Go 侧入库时会再清洗丢弃）。 */
+/** 按指定码页解码，非法字节替换为 U+FFFD。 */
 internal fun decodeWith(b: ByteArray, cs: Charset): String {
     val decoder = cs.newDecoder()
         .onMalformedInput(CodingErrorAction.REPLACE)

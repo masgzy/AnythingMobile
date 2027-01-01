@@ -1,8 +1,10 @@
 package com.masgzy.anything.data
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -13,6 +15,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class SearchPagingTest {
     private val names = SearchCriteria(" type:doc dir:Download 报告 ", SearchTab.NAME, SearchSort(), emptySet())
@@ -78,6 +83,33 @@ class SearchPagingTest {
     }
 
     @Test
+    fun fileEventsDoNotStarveSlowReadsOrResetAnUnchangedPage() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var calls = 0
+        val pager = SearchPager(this) { _, _ ->
+            if (++calls == 1) {
+                started.complete(Unit)
+                release.await()
+            }
+            page(if (calls <= 3) "/same" else "/different").copy(elapsedMs = calls.toLong())
+        }
+        pager.submit(names)
+        withTimeout(3000) { started.await() }
+        repeat(10) { pager.refresh(local = true) }
+        release.complete(Unit)
+        val initial = pager.loaded()
+        assertEquals(2, calls)
+        pager.refresh(local = true)
+        yield()
+        assertSame(initial, pager.state.value)
+        pager.refresh(local = true)
+        yield()
+        assertEquals(setOf("/different"), pager.state.value?.page?.paths)
+        assertFalse(pager.canDelete(initial, setOf("/same")))
+    }
+
+    @Test
     fun refreshAfterDeletionClampsMissingLastPage() = runBlocking {
         var removed = false
         val pager = SearchPager(this) { _, offset ->
@@ -115,5 +147,70 @@ class SearchPagingTest {
         } finally {
             finish.complete(Unit)
         }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun switchingTabImmediatelySignalsRunningSearchAndSkipsObsoleteQueuedSearch() = runBlocking {
+        val dispatcher = Dispatchers.Default.limitedParallelism(1)
+        val nativeEntered = CompletableDeferred<AtomicBoolean>()
+        val secondQueued = CompletableDeferred<Unit>()
+        val releaseNative = CountDownLatch(1)
+        val skipped = AtomicBoolean(true)
+        val content = names.copy(tab = SearchTab.CONTENT)
+        val pager = SearchPager(this) { criteria, _ ->
+            if (criteria.tab != SearchTab.CONTENT) page("/new") else {
+                if (criteria != content) secondQueued.complete(Unit)
+                withSearchCancellation(dispatcher) { cancelled ->
+                    if (criteria == content) {
+                        nativeEntered.complete(cancelled)
+                        check(releaseNative.await(3, TimeUnit.SECONDS))
+                    } else skipped.set(false)
+                    page("/old")
+                }
+            }
+        }
+        try {
+            pager.submit(content)
+            val running = withTimeout(3000) { nativeEntered.await() }
+            val nextInput = content.copy(query = "changed")
+            pager.submit(nextInput)
+            assertTrue(running.get()) // JNI 线程仍被闩锁占用，信号不必等它归还
+            withTimeout(3000) { secondQueued.await() }
+            pager.submit(names.copy(query = nextInput.query))
+            val visible = pager.loaded()
+            assertEquals(setOf("/new"), visible.page!!.paths)
+            releaseNative.countDown()
+            withSearchCancellation(dispatcher) { Unit }
+            assertTrue(skipped.get())
+            assertSame(visible, pager.state.value)
+        } finally {
+            releaseNative.countDown()
+        }
+    }
+
+    @Test
+    fun tabSwipeCancelsAndResumesAnUnfinishedPageOnlyOnSettle() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val never = CompletableDeferred<Unit>()
+        var calls = 0
+        val pager = SearchPager(this) { _, offset ->
+            calls++
+            if (offset == 200L && calls == 2) {
+                started.complete(Unit)
+                never.await()
+            }
+            page("/$offset", more = true)
+        }
+        pager.submit(names)
+        pager.move(pager.loaded(), forward = true)
+        withTimeout(3000) { started.await() }
+        pager.pause()
+        pager.refresh()
+        yield()
+        assertEquals(2, calls)
+        pager.submit(names)
+        assertEquals(200L, pager.loaded().offset)
+        assertEquals(3, calls)
     }
 }

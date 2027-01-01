@@ -13,6 +13,12 @@ val keystoreProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
+// Only ci.yml supplies a public run number. Local and emulator builds stay unnumbered.
+val ciRunNumber = providers.gradleProperty("ciRunNumber").orNull?.let { raw ->
+    raw.toIntOrNull()?.takeIf { it in 1..2_099_900_000 && it.toString() == raw }
+        ?: error("ciRunNumber must be a positive Android CI run number")
+}
+
 android {
     namespace = "com.masgzy.anything"
     // 37 = Android 17：compose 1.12.0 与 material-kolor 5.0.1 的
@@ -127,12 +133,21 @@ android {
     }
 }
 
-// 仅精简 Android CI 的独立 APK；不设置 abiFilters，通用包仍需包含三种引擎库。
-if (providers.gradleProperty("compactCi").orNull == "true") {
+// Keep CI versionCode above historical CI APKs, without modifying the release channel.
+val compactCi = providers.gradleProperty("compactCi").orNull == "true"
+if (ciRunNumber != null || compactCi) {
     androidComponents.onVariants(androidComponents.selector().withBuildType("ci")) { variant ->
         variant.outputs.forEach { output ->
             val abi = output.filters.singleOrNull { it.filterType == FilterConfiguration.FilterType.ABI }
-            if (abi != null && abi.identifier != "arm64-v8a") output.enabled.set(false)
+            if (compactCi && abi != null && abi.identifier != "arm64-v8a") output.enabled.set(false)
+            if (ciRunNumber != null) {
+                val base = output.versionName.get().removeSuffix("-ci").substringBefore('+')
+                val version = "$base-ci.$ciRunNumber"
+                val flavor = variant.productFlavors.single { it.first == "channel" }.second
+                output.versionName.set(version)
+                output.versionCode.set(100_000 + ciRunNumber)
+                output.outputFileName.set("AnythingMobile-$version-$flavor-${abi?.identifier ?: "universal"}.apk")
+            }
         }
     }
 }

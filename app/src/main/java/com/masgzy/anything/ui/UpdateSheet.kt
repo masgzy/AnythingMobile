@@ -40,7 +40,7 @@ import ui.feice.mochi.basic.MochiSurface
 import ui.feice.mochi.theme.MochiTheme
 
 /**
- * 更新说明从 GitHub Release 渲染；下载仍交由浏览器和系统安装器处理。
+ * 正常版打开 GitHub Release，CI 版打开对应运行的 nightly.link；下载均由浏览器处理。
  */
 @Composable
 fun UpdateSheet(
@@ -48,6 +48,7 @@ fun UpdateSheet(
     onDismiss: () -> Unit,
 ) {
     val uriHandler = LocalUriHandler.current
+    val isCi = release.ciRunNumber != null
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
     val mochi = LocalUiMode.current == DesignStyle.MOCHI
     val palette = uiPalette()
@@ -68,7 +69,7 @@ fun UpdateSheet(
                 Spacer(Modifier.size(12.dp))
             }
             AppText(
-                "发现新版本 ${release.tagName.removePrefix("v")}",
+                (if (isCi) "发现 CI 新版 " else "发现新版本 ") + release.tagName.removePrefix("v"),
                 style = when {
                     mochi -> MochiTheme.textStyles.titleLarge
                     miuix -> MiuixTheme.textStyles.title3
@@ -94,7 +95,7 @@ fun UpdateSheet(
             ReleaseNotes(body, Modifier.weight(1f, fill = false), padding = horizontalInset)
         }
 
-        // 按钮行：前往下载（跳 Release 页）+ 下次再说
+        // 按钮行：打开 Release 或本次 CI 运行 + 下次再说
         Row(
             Modifier
                 .fillMaxWidth()
@@ -114,7 +115,8 @@ fun UpdateSheet(
         }
         // 提示：下载页需按设备架构选 APK
         AppText(
-            "将在浏览器打开 GitHub Release 页面，按设备架构下载对应 APK 安装",
+            if (isCi) "nightly.link 无需登录 GitHub。选择不带 .apk 后缀的 standard 条目下载 ZIP，解压后安装；不确定架构时选 universal 通用包。"
+            else "在 GitHub 下载适合设备架构的 APK；不确定架构时可选 universal 通用包。",
             style = when {
                 mochi -> MochiTheme.textStyles.footnote
                 miuix -> MiuixTheme.textStyles.footnote1

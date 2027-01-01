@@ -15,13 +15,13 @@
 //! - 快照保存与下一次扫描互斥（save_wg 串行化），避免读到半新半旧状态；
 //! - 加载失败（文件损坏/版本不符）静默放弃，由全量扫描兜底。
 
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::nameindex::{NameIndex, NameRecord, SnapshotRows};
+use crate::nameindex::{NameIndex, NameRecord, RestoredRows, SnapshotRows};
 
 /// 快照格式版本（v4：Rust 版 JSON 格式首发；Go v3 的 gob 格式无法解析
 /// 即静默放弃恢复，与"损坏快照"同一降级路径）。
@@ -111,32 +111,30 @@ fn write_snapshot<T: Serialize>(
 /// 从磁盘恢复索引（进程内只执行一次，引擎构造时调用）。
 /// 首次使用（无快照）与加载失败均静默返回，由后续全量扫描兜底。
 pub fn restore_snapshot(data_dir: &str, targets: &[&NameIndex]) {
-    if data_dir.is_empty() {
+    if data_dir.is_empty() || targets.len() < 4 {
         return;
     }
     let Ok(data) = std::fs::File::open(snapshot_path(data_dir)) else {
         return; // 无快照：首次使用
     };
-    let mut gz = flate2::bufread::GzDecoder::new(BufReader::with_capacity(128 << 10, data));
-    let mut json = Vec::new();
-    if gz.read_to_end(&mut json).is_err() {
-        return; // 非 gzip 格式（旧 Go 快照）：放弃恢复
-    }
-    let snap: Snapshot = match serde_json::from_slice(&json) {
-        Ok(s) => s,
-        Err(_) => return, // 损坏（或旧 gob 格式）：放弃恢复
+    // 解压前后都缓冲：避免逐字节调用解压器，同时不保留整份 JSON 或记录数组。
+    // from_reader 会读到 EOF（包括 gzip 尾部 CRC 校验），失败时四张临时表一起丢弃。
+    let gz = flate2::bufread::GzDecoder::new(BufReader::with_capacity(128 << 10, data));
+    let Ok(snap) = serde_json::from_reader::<_, Snapshot<RestoredRows>>(BufReader::with_capacity(
+        128 << 10,
+        gz,
+    )) else {
+        return;
     };
-    drop(json);
     if snap.version != SNAPSHOT_VERSION {
         return; // 版本不符：放弃恢复
     }
-    if targets.len() < 4 {
-        return;
+    for (target, rows) in targets
+        .iter()
+        .zip([snap.names, snap.dirs, snap.ext_names, snap.ext_dirs])
+    {
+        target.install_snapshot(rows);
     }
-    targets[0].import_records(&snap.names);
-    targets[1].import_records(&snap.dirs);
-    targets[2].import_records(&snap.ext_names);
-    targets[3].import_records(&snap.ext_dirs);
 }
 
 // ---------------------------------------------------------------- 落盘串行化
@@ -262,6 +260,32 @@ mod tests {
         restored.reset();
         restore_snapshot(dir, &[&restored, &empty, &empty, &empty]);
         assert_eq!(restored.count(), 0);
+    }
+
+    #[test]
+    fn invalid_last_table_or_crc_never_publishes_a_partial_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let files = NameIndex::new("file");
+        files.add("/previous.txt", 1, 2);
+        let other = NameIndex::new("folder");
+        for (tail, corrupt_crc) in [("null", false), ("[]", true), ("[]", false)] {
+            let json = format!(
+                r#"{{"version":4,"saved_at":0,"names":[{{"path":"/next.txt"}}],"ext_dirs":{tail}}}"#
+            );
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(json.as_bytes()).unwrap();
+            let mut data = enc.finish().unwrap();
+            if corrupt_crc {
+                let footer = data.len() - 8;
+                data[footer] ^= 1;
+            }
+            std::fs::write(snapshot_path(dir), data).unwrap();
+            restore_snapshot(dir, &[&files, &other, &other, &other]);
+            let valid = tail == "[]" && !corrupt_crc;
+            assert_eq!(files.search("next", 1).len(), usize::from(valid));
+            assert_eq!(files.search("previous", 1).len(), usize::from(!valid));
+        }
     }
 
     #[test]

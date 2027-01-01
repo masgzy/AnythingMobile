@@ -1,16 +1,32 @@
 package com.masgzy.anything.data
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UpdateRepositoryTest {
     @Test
     fun signedTagsCompareByAlphaNumber() {
+        assertTrue(UpdateRepository.isNewer("v1.0.0-alpha32+sig", "1.0.0-alpha30"))
         assertTrue(UpdateRepository.isNewer("v1.0.0-alpha32+sig", "1.0.0-alpha31+sig"))
         assertTrue(UpdateRepository.isNewer("v1.0.0-alpha31+sig", "1.0.0-alpha30"))
         assertFalse(UpdateRepository.isNewer("v1.0.0-alpha30", "1.0.0-alpha31+sig"))
         assertFalse(UpdateRepository.isNewer("v1.0.0-alpha31+sig", "1.0.0-alpha32"))
+    }
+
+    @Test
+    fun plainReleaseTagReachesLegacyClientsWithoutChangingApkSignatureMetadata() {
+        // 旧客户端会把整个 alpha 后缀当成一个十进制数。
+        fun legacyNumber(tag: String) = tag.substringAfter("-alpha").toIntOrNull() ?: 0
+        val next = "v1.0.0-alpha33"
+        assertEquals(0, legacyNumber("v1.0.0-alpha32+sig"))
+        for (current in listOf("1.0.0-alpha30", "1.0.0-alpha31+sig")) {
+            assertTrue(legacyNumber(next) > legacyNumber(current))
+        }
+        assertTrue(UpdateRepository.isNewer(next, "1.0.0-alpha32+sig"))
+        assertEquals(0, UpdateRepository.compareVersions(next, "1.0.0-alpha33+sig"))
     }
 
     @Test
@@ -52,6 +68,8 @@ class UpdateRepositoryTest {
             "1.0.0-rc1-ci-ci", "1.0.0+", "1.0.0-alpha31+sig..1", "1.0.0+sig+extra",
             "1.0.0+bad metadata", "2147483648.0.0", "1.0.0-alpha2147483648",
         )) {
+            assertNull(UpdateRepository.compareVersions(invalid, "1.0.0-alpha32+sig"))
+            assertNull(UpdateRepository.compareVersions("v1.0.0-alpha33", invalid))
             assertFalse("remote: $invalid", UpdateRepository.isNewer(invalid, "0.0.0"))
             assertFalse("current: $invalid", UpdateRepository.isNewer("9.0.0", invalid))
         }

@@ -35,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.masgzy.anything.R
 import com.masgzy.anything.data.DesignStyle
@@ -69,6 +70,7 @@ internal fun SearchTopBar(
 ) {
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val hint = stringResource(R.string.search_hint)
     val submit: (String) -> Unit = {
         focus.clearFocus()
         keyboard?.hide()
@@ -93,7 +95,7 @@ internal fun SearchTopBar(
                     expanded = editing,
                     onExpandedChange = { editing = it },
                     modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
-                    label = "请输入查询关键词",
+                    label = hint,
                     interactionSource = interaction,
                     trailingIcon = {
                         if (query.isNotEmpty()) {
@@ -115,7 +117,7 @@ internal fun SearchTopBar(
                     query = query,
                     onQueryChange = onQueryChange,
                     modifier = field,
-                    placeholder = "请输入查询关键词",
+                    placeholder = hint,
                     onSearch = submit,
                     onCancel = { submit("") },
                     height = MochiButtonDefaults.BarItemSize,
@@ -129,7 +131,7 @@ internal fun SearchTopBar(
                         onSearch = submit,
                         expanded = false,
                         onExpandedChange = {},
-                        placeholder = { Text("请输入查询关键词") },
+                        placeholder = { Text(hint) },
                         leadingIcon = { Icon(painterResource(R.drawable.ic_search), null) },
                         trailingIcon = {
                             if (query.isNotEmpty()) {
@@ -149,7 +151,7 @@ internal fun SearchTopBar(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SearchTabs(state: PagerState) {
-    val tabs = remember { persistentListOf("文件名", "Office 正文", "目录名") }
+    val tabs = remember { persistentListOf("文件名", "文档正文", "目录名") }
     if (LocalUiMode.current == DesignStyle.MOCHI) {
         MochiTabRow(state = state, tabs = tabs)
         return

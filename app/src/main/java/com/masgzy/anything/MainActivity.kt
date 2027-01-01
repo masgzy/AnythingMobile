@@ -1,6 +1,7 @@
 package com.masgzy.anything
 
 import android.os.Bundle
+import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -21,6 +22,8 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
@@ -41,8 +44,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.masgzy.anything.crash.CrashReporter
 import com.masgzy.anything.log.AppLogger
 import com.masgzy.anything.ui.AppConfirmDialog
+import com.masgzy.anything.ui.AppearanceDialog
+import com.masgzy.anything.ui.AppearanceOptions
 import com.masgzy.anything.ui.DirectoryScreen
 import com.masgzy.anything.ui.FloatingBottomBar
+import com.masgzy.anything.ui.FrameTestAppearance
+import com.masgzy.anything.ui.FrameTestCountdown
+import com.masgzy.anything.ui.FrameTestDialogs
+import com.masgzy.anything.ui.FrameTestEffects
+import com.masgzy.anything.ui.FrameTestState
 import com.masgzy.anything.ui.LocalFloatingBarPadding
 import com.masgzy.anything.ui.SearchScreen
 import com.masgzy.anything.ui.SettingsScreen
@@ -67,12 +77,22 @@ import kotlinx.coroutines.launch
  * 内容延伸到底栏之下（玻璃取样需要），滚动列表尾部经
  * [LocalFloatingBarPadding] 实测预留（照 NPatch 动态测量方案）。
  *
- * 自动索引更新：SearchScreen 内部在 ON_RESUME 调用 AppViewModel.autoScanIfNeed()。
+ * 自动索引更新跟随 Activity，不依赖搜索页是否被预组合。
  */
 class MainActivity : ComponentActivity() {
 
     private val viewModel: AppViewModel by viewModels {
         AppViewModel.factory(application)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.setForeground(true)
+    }
+
+    override fun onStop() {
+        viewModel.setForeground(false)
+        super.onStop()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -85,6 +105,7 @@ class MainActivity : ComponentActivity() {
             Root(
                 viewModel = viewModel,
                 onRequestAllFiles = { StoragePermissions.requestAllFiles(this@MainActivity) },
+                window = window,
             )
         }
     }
@@ -94,6 +115,7 @@ class MainActivity : ComponentActivity() {
 private fun Root(
     viewModel: AppViewModel,
     onRequestAllFiles: () -> Unit,
+    window: Window,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     // pager 状态提升到主题之外：各风格的主题包装层不同，切换时会重建主题内
@@ -134,6 +156,7 @@ private fun Root(
                     onRequestAllFiles,
                     onShowWelcome = { showWelcome = true },
                     pagerState = pagerState,
+                    window = window,
                 )
             }
         }
@@ -175,11 +198,14 @@ private fun MainShell(
     onRequestAllFiles: () -> Unit,
     onShowWelcome: () -> Unit,
     pagerState: androidx.compose.foundation.pager.PagerState,
+    window: Window,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var showSyntaxHelp by rememberSaveable { mutableStateOf(false) }
     var showLog by rememberSaveable { mutableStateOf(false) }
+    // 设置单选框由主壳持有，不依赖 Pager 中设置页的组合生命周期。
+    var appearance by rememberSaveable { mutableStateOf<AppearanceDialog?>(null) }
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     // 启动自动检查更新（alpha24）：首次挂载后延迟几秒，开关关闭则不查
@@ -191,7 +217,13 @@ private fun MainShell(
     }
 
     val surface = uiPalette().surface
-    val layers = rememberBottomBarLayers(settings, surface)
+    val pagerPosition = remember(pagerState) {
+        { pagerState.currentPage + pagerState.currentPageOffsetFraction }
+    }
+    val layers = rememberBottomBarLayers(settings, surface, pagerPosition)
+    val frameTest = remember { FrameTestState() }
+    val testedAppearance = FrameTestAppearance(settings.designStyle.name, layers.mode, settings.showPaginator)
+    FrameTestEffects(window, frameTest, testedAppearance)
 
     // —— 底栏占位实测（NPatch dynamicFloatingBottomBarPadding 同款）——
     val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -199,11 +231,12 @@ private fun MainShell(
     val onBarHeight: (androidx.compose.ui.unit.Dp) -> Unit = { barPadding = it }
 
     // 返回语义：子页面优先关闭；否则目录/设置 tab 平滑滚回搜索（与底栏语义一致）
-    BackHandler(enabled = settledPage != 0 && !showSyntaxHelp && !showLog) {
+    BackHandler(enabled = settledPage != 0 && !showSyntaxHelp && !showLog && appearance == null && frameTest.running == null) {
         scope.launch { pagerState.animateScrollToPage(0) }
     }
     BackHandler(enabled = showSyntaxHelp) { showSyntaxHelp = false }
     BackHandler(enabled = showLog) { showLog = false }
+    BackHandler(enabled = frameTest.running != null) { frameTest.cancel() }
 
     // 底栏占位 padding 对整个壳生效（页面滚动尾部 contentPadding 消费它）
     CompositionLocalProvider(LocalFloatingBarPadding provides barPadding) {
@@ -215,6 +248,7 @@ private fun MainShell(
         // —— 内容层（玻璃 backdrop 的录制源；教程页打开时底栏隐藏，Pager 仍在栈底）——
         HorizontalPager(
             state = pagerState,
+            userScrollEnabled = appearance == null,
             modifier = Modifier.fillMaxSize().then(layers.pageModifier),
         ) { page ->
             when (page) {
@@ -224,6 +258,8 @@ private fun MainShell(
                     onShowWelcome = onShowWelcome,
                     onOpenSyntaxHelp = { showSyntaxHelp = true },
                     onOpenLog = { showLog = true },
+                    onAppearance = { appearance = it },
+                    onFrameTest = if (frameTest.running == null) frameTest::open else null,
                 )
                 else -> SearchScreen(
                     viewModel = viewModel,
@@ -286,18 +322,24 @@ private fun MainShell(
             FloatingBottomBar(
                 selected = settledPage,
                 onSelect = { index ->
-                    scope.launch { pagerState.animateScrollToPage(index) }
+                    if (appearance == null) scope.launch { pagerState.animateScrollToPage(index) }
                 },
                 floating = settings.showPaginator,
                 layers = layers,
                 onBarHeight = onBarHeight,
             )
         }
+        FrameTestCountdown(frameTest, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 8.dp))
         }
     }
 
-    // —— 更新弹窗（窗口层浮层，挂载位置不影响呈现；任意 tab 均可弹出）——
-    if (updateState is AppViewModel.UpdateState.Available) {
+    // 外观选择优先，避免启动检查返回时两个弹层同时抢焦点。
+    val dialog = appearance
+    if (frameTest.engaged) {
+        FrameTestDialogs(frameTest, testedAppearance)
+    } else if (dialog != null) {
+        AppearanceOptions(dialog, viewModel, onDismiss = { appearance = null })
+    } else if (updateState is AppViewModel.UpdateState.Available) {
         UpdateSheet(
             release = (updateState as AppViewModel.UpdateState.Available).release,
             onDismiss = viewModel::dismissUpdate,

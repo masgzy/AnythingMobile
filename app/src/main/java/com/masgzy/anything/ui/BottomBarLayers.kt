@@ -52,7 +52,11 @@ internal class BottomBarLayers(
 )
 
 @Composable
-internal fun rememberBottomBarLayers(settings: AppSettings, surface: Color): BottomBarLayers {
+internal fun rememberBottomBarLayers(
+    settings: AppSettings,
+    surface: Color,
+    pagerPosition: (() -> Float)? = null,
+): BottomBarLayers {
     val sdk = Build.VERSION.SDK_INT
     // 只在确实需要时查询 EGL 能力；旧系统的 shaders 包含 ES3 实际可用性检查。
     val canUseMochi = settings.designStyle == DesignStyle.MOCHI && settings.showPaginator &&
@@ -71,7 +75,7 @@ internal fun rememberBottomBarLayers(settings: AppSettings, surface: Color): Bot
         }
         FloatingBottomBarMode.CompatGlass -> {
             val source = rememberCompatGlassSource()
-            BottomBarLayers(mode, source.capture(surface), compat = source)
+            BottomBarLayers(mode, source.capture(surface, pagerPosition), compat = source)
         }
         FloatingBottomBarMode.LiquidGlass, FloatingBottomBarMode.Blur -> {
             val source = rememberLayerBackdrop { drawRect(surface); drawContent() }

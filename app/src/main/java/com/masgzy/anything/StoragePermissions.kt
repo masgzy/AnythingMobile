@@ -22,11 +22,20 @@ import androidx.core.content.ContextCompat
  */
 object StoragePermissions {
 
-    /** 引擎可用的扫描根目录（按系统版本决定）。 */
-    fun scanRoots(context: Context): Array<String> {
-        val external = Environment.getExternalStorageDirectory()?.absolutePath
-        return if (external != null) arrayOf(external) else arrayOf(context.filesDir.absolutePath)
+    /** Android 10 还要确认系统确实允许此应用使用传统共享存储。 */
+    internal fun usesLegacyAndroidDataAccess(): Boolean = usesLegacyAndroidDataAccess(Build.VERSION.SDK_INT) {
+        Environment.isExternalStorageLegacy()
     }
+
+    internal fun usesLegacyAndroidDataAccess(sdk: Int, isLegacyOnAndroid10: () -> Boolean): Boolean = when {
+        sdk < Build.VERSION_CODES.Q -> true
+        sdk == Build.VERSION_CODES.Q -> isLegacyOnAndroid10()
+        else -> false
+    }
+
+    /** 引擎可用的扫描根目录（按系统版本决定）。 */
+    // 共享存储不可用时不得回退到应用私有目录，否则索引快照会触发自身的监听。
+    fun scanRoots(): List<String> = listOfNotNull(Environment.getExternalStorageDirectory()?.absolutePath)
 
     fun hasStorageAccess(context: Context): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

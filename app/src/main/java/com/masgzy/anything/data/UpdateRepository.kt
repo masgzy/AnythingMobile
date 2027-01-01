@@ -3,12 +3,13 @@ package com.masgzy.anything.data
 import com.masgzy.anything.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * 更新检查 —— GitHub Releases API（alpha24）。
+ * 正常版通过 GitHub Releases 检查更新；CI 版只查看 Android CI 的构建产物。
  *
  * 设计要点：
  *  - 用 `releases?per_page=1` 而非 `releases/latest`：本项目所有发布均标记
@@ -23,26 +24,68 @@ object UpdateRepository {
 
     const val REPO_URL = "https://github.com/masgzy/AnythingMobile"
 
-    private const val API_RELEASES =
-        "https://api.github.com/repos/masgzy/AnythingMobile/releases?per_page=1"
+    private const val API_REPO = "https://api.github.com/repos/masgzy/AnythingMobile"
 
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 8_000
 
-    /** 远端最新一条 Release（本项目的发布均为 prerelease，取列表第一条即最新）。 */
+    val isCiBuild: Boolean get() = BuildConfig.BUILD_TYPE == "ci"
+
     data class ReleaseInfo(
         val tagName: String,
         val name: String,
         val body: String,
         val htmlUrl: String,
+        val ciRunNumber: Int? = null,
     )
 
-    /**
-     * 拉取远端最新 Release。
-     * @return 成功返回 [ReleaseInfo]；网络/解析失败抛出异常（调用方兜底为「检查失败」）。
-     */
-    suspend fun fetchLatestRelease(): ReleaseInfo = withContext(Dispatchers.IO) {
-        val conn = (URL(API_RELEASES).openConnection() as HttpURLConnection).apply {
+    /** Returns only a newer, downloadable build; network and malformed version errors propagate. */
+    suspend fun findUpdate(): ReleaseInfo? = withContext(Dispatchers.IO) {
+        if (!BuildConfig.UPDATE_CHECK) return@withContext null
+        if (isCiBuild) return@withContext findCiUpdate()
+        val arr = JSONArray(getJson("/releases?per_page=1"))
+        if (arr.length() == 0) error("仓库暂无任何 Release")
+        val o = arr.getJSONObject(0)
+        val tag = o.getString("tag_name")
+        val newer = compareVersions(tag) ?: error("无法识别版本号，请到 GitHub 查看发布页")
+        if (newer <= 0) return@withContext null
+        ReleaseInfo(
+            tagName = tag,
+            name = o.optString("name"),
+            body = o.optString("body"),
+            htmlUrl = o.optString("html_url").takeIf { it.startsWith("$REPO_URL/releases/tag/") } ?: REPO_URL,
+        )
+    }
+
+    private suspend fun findCiUpdate(): ReleaseInfo? {
+        val current = CiUpdates.currentRun(BuildConfig.VERSION_NAME)
+            ?: error("无法识别本机 CI 版本号，请到 GitHub Actions 查看构建")
+        val path = "/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=${CiUpdates.RUNS_PAGE_SIZE}"
+        val runs = JSONObject(getJson(path)).getJSONArray("workflow_runs").objects().map { o ->
+            CiUpdates.Run(
+                o.getLong("id"), o.getInt("run_number"), o.getString("head_branch"),
+                o.getString("conclusion"), o.getString("path"), o.getString("event"),
+                o.optJSONObject("head_repository")?.optString("full_name").orEmpty(),
+            )
+        }
+        val update = CiUpdates.latestInstallable(current, runs) { id ->
+            JSONObject(getJson("/actions/runs/$id/artifacts?per_page=30")).getJSONArray("artifacts").objects().map { o ->
+                CiUpdates.Artifact(o.getString("name"), o.getBoolean("expired"), o.getLong("size_in_bytes"))
+            }
+        } ?: return null
+        return ReleaseInfo(
+            tagName = update.version,
+            name = "Android CI #${update.run.number}",
+            body = "main 分支的 Android CI 构建 #${update.run.number} 已通过。通过 nightly.link 下载本次构建的 ZIP，无需登录 GitHub；解压后安装其中的 APK。",
+            htmlUrl = CiUpdates.downloadUrl(update.run.id),
+            ciRunNumber = update.run.number,
+        )
+    }
+
+    private fun JSONArray.objects(): List<JSONObject> = List(length()) { getJSONObject(it) }
+
+    private fun getJson(path: String): String {
+        val conn = (URL("$API_REPO$path").openConnection() as HttpURLConnection).apply {
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
             requestMethod = "GET"
@@ -55,40 +98,30 @@ object UpdateRepository {
             if (code != HttpURLConnection.HTTP_OK) {
                 error("GitHub API HTTP $code")
             }
-            val json = conn.inputStream.bufferedReader().use { it.readText() }
-            val arr = org.json.JSONArray(json)
-            if (arr.length() == 0) error("仓库暂无任何 Release")
-            val o = arr.getJSONObject(0) as JSONObject
-            ReleaseInfo(
-                tagName = o.optString("tag_name").ifBlank { "unknown" },
-                name = o.optString("name"),
-                body = o.optString("body"),
-                // 审计 V-6 加固：htmlUrl 白名单 —— 只放行本仓库 URL，
-                // API 返回被篡改时退回仓库主页，杜绝诱导跳转恶意页
-                htmlUrl = o.optString("html_url")
-                    .takeIf { it.startsWith(REPO_URL) } ?: REPO_URL,
-            )
+            return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()
         }
     }
 
-    // Gradle 会把 -ci 追加在版本名末尾：既可能是 alpha31-ci，也可能是 alpha31+sig-ci。
-    // 构建元数据和 CI 标记只校验格式，不参与排序。
+    // 正常版仍按正式发布版本规则比较；这里兼容历史的无编号 CI 后缀。
     private val versionPattern = Regex(
         """[vV]?([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?""" +
             """(?:-(alpha|beta|rc)([0-9]+))?(?:-ci)?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*+)?""",
     )
 
-    /** 依次比较主、次、补丁、阶段、阶段编号；任一版本不合法时不提示更新。 */
-    fun isNewer(remote: String, current: String = BuildConfig.VERSION_NAME): Boolean {
-        val r = parseVersion(remote) ?: return false
-        val c = parseVersion(current) ?: return false
+    /** 比较失败不能等同于「已是最新」。正数表示远端较新。 */
+    internal fun compareVersions(remote: String, current: String = BuildConfig.VERSION_NAME): Int? {
+        val r = parseVersion(remote) ?: return null
+        val c = parseVersion(current) ?: return null
         for (i in r.indices) {
-            if (r[i] != c[i]) return r[i] > c[i]
+            if (r[i] != c[i]) return r[i].compareTo(c[i])
         }
-        return false
+        return 0
     }
+
+    fun isNewer(remote: String, current: String = BuildConfig.VERSION_NAME): Boolean =
+        (compareVersions(remote, current) ?: 0) > 0
 
     /** 保留原有的 1–3 段数字写法，缺失的次版本和补丁位补零，避免阶段号错位。 */
     private fun parseVersion(raw: String): List<Int>? {

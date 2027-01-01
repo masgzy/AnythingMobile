@@ -52,6 +52,7 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
     val scanning = repoState.phase != ScanPhase.IDLE
     val miuix = LocalUiMode.current == DesignStyle.MIUIX
     val mochi = LocalUiMode.current == DesignStyle.MOCHI
+    var showExclusions by rememberSaveable { mutableStateOf(false) }
     var pickerError by rememberSaveable { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
@@ -60,8 +61,7 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                 "未收到目录授权，请重新选择目录。"
             } else {
                 runCatching {
-                    val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    context.contentResolver.takePersistableUriPermission(uri, flags)
+                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     viewModel.addSearchDir(uri.toString())
                 }.exceptionOrNull()?.let { "无法保存目录授权，请尝试选择其他目录。" }
             }
@@ -83,14 +83,14 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
             ),
             verticalArrangement = Arrangement.spacedBy(if (miuix) 12.dp else 16.dp),
         ) {
-            item(key = "status") { DirectoryIndexStatus(indexStats, scanning) }
+            item(key = "status") { DirectoryIndexStatus(indexStats, externalCount, scanning) }
             if (scanning) {
                 item(key = "progress") {
                     DirectoryScanProgress(
                         statusText = repoState.statusText,
                         scanned = repoState.scanned,
                         firstBuild = repoState.phase == ScanPhase.FIRST_BUILD,
-                        onCancel = { viewModel.cancelScan() },
+                        onCancel = if (repoState.phase == ScanPhase.SAF_COMMIT) null else viewModel::cancelScan,
                     )
                 }
             }
@@ -102,14 +102,19 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                     ) { viewModel.setIndexScope(IndexScope.FULL_DISK_AND_DIRS) }
                     DirectoryDivider()
                     DirectoryScopeRow(
-                        "仅目录", "只索引已授权的目录，其余存储位置不参与搜索。",
+                        "仅目录", "主索引只收录已授权的目录。",
                         settings.indexScope == IndexScope.DIRS_ONLY,
                     ) { viewModel.setIndexScope(IndexScope.DIRS_ONLY) }
                     DirectoryDivider()
                     DirectoryScopeRow(
-                        "仅全盘", "扫描整个共享存储；下方目录仅作授权记录。",
+                        "仅全盘", "扫描共享存储；已授权目录仅作记录。",
                         settings.indexScope == IndexScope.FULL_DISK_ONLY,
                     ) { viewModel.setIndexScope(IndexScope.FULL_DISK_ONLY) }
+                }
+            }
+            item(key = "exclusions") {
+                DirectoryCard {
+                    DirectoryExclusionRow(settings.excludedDirs.size) { showExclusions = true }
                 }
             }
             item(key = "dirs") {
@@ -119,7 +124,7 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                     IndexScope.FULL_DISK_ONLY -> "已授权目录（仅记录）"
                 }) {
                     if (settings.searchDirs.isEmpty()) {
-                        DirectoryInfoRow("尚未添加目录", "通过系统文件夹选择器授权要纳入搜索的目录。", R.drawable.ic_folder)
+                        DirectoryInfoRow("尚未添加目录", "通过系统文件夹选择器添加授权。", R.drawable.ic_folder)
                     } else {
                         settings.searchDirs.forEachIndexed { index, uri ->
                             if (index > 0) DirectoryDivider()
@@ -137,15 +142,24 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                 }
             }
             item(key = "external") {
-                DirectorySection("扩展收录") {
-                    AndroidDataPermissionRow(
-                        enabled = settings.scanAndroidData,
-                        shizukuStatus = shizukuState.status,
-                        externalCount = externalCount,
-                        onToggle = { viewModel.setAndroidDataEnabled(it) },
-                        onRequestPermission = { viewModel.requestShizukuPermission() },
-                        onOpenDownload = { viewModel.openShizukuDownload() },
-                    )
+                if (viewModel.usesLegacyAndroidDataAccess) {
+                    DirectorySection("应用数据目录") {
+                        DirectoryInfoRow(
+                            "Android/data", "使用存储空间权限，按当前索引范围收录系统允许读取的文件，无需额外授权。",
+                            R.drawable.ic_folder_special,
+                        )
+                    }
+                } else {
+                    DirectorySection("扩展收录") {
+                        AndroidDataPermissionRow(
+                            enabled = settings.scanAndroidData,
+                            shizukuStatus = shizukuState.status,
+                            externalCount = externalCount,
+                            onToggle = { viewModel.setAndroidDataEnabled(it) },
+                            onRequestPermission = { viewModel.requestShizukuPermission() },
+                            onOpenDownload = { viewModel.openShizukuDownload() },
+                        )
+                    }
                 }
             }
             item(key = "sync") {
@@ -156,21 +170,22 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     DirectoryHeading("索引操作")
-                    AppButton(onClick = { viewModel.syncDirIndex() }, enabled = !scanning, modifier = Modifier.fillMaxWidth()) {
+                    val canScan = !scanning && repoState.ready
+                    AppButton(onClick = { viewModel.syncDirIndex() }, enabled = canScan, modifier = Modifier.fillMaxWidth()) {
                         AppText(rebuildLabel)
                     }
                     val incrementalScan: () -> Unit = { viewModel.startScan(incremental = true) }
                     if (miuix) {
                         MiuixTextButton(
-                            text = "增量扫描", onClick = incrementalScan, enabled = !scanning,
+                            text = "增量扫描", onClick = incrementalScan, enabled = canScan,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     } else if (mochi) {
-                        AppTextButton(onClick = incrementalScan, enabled = !scanning, modifier = Modifier.fillMaxWidth()) {
+                        AppTextButton(onClick = incrementalScan, enabled = canScan, modifier = Modifier.fillMaxWidth()) {
                             AppText("增量扫描")
                         }
                     } else {
-                        OutlinedButton(onClick = incrementalScan, enabled = !scanning, modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = incrementalScan, enabled = canScan, modifier = Modifier.fillMaxWidth()) {
                             AppText("增量扫描")
                         }
                     }
@@ -179,18 +194,30 @@ fun DirectoryScreen(viewModel: AppViewModel, modifier: Modifier = Modifier) {
             item(key = "guide") {
                 DirectorySection("使用说明") {
                     DirectoryInfoRow(
-                        "从目录搜索", "添加目录后同步索引，再到「搜索」页输入关键词。可匹配文件名和支持的 Office 文档正文。",
+                        "从目录搜索", "添加目录后，选择「仅目录」或「全盘 + 目录」并同步索引。可搜文件名、目录名及支持的 Office、WPS 和 PDF 正文。",
                         R.drawable.ic_search,
                     )
                     DirectoryDivider()
                     DirectoryInfoRow(
-                        "关于目录授权", "授权保存在本机，卸载后失效。虚拟目录每次同步都会重新读取；" +
-                            "大量普通文件可在授予所有文件访问权限后使用更快的扫描管线。",
+                        "关于目录授权", "授权保存在本机，卸载后失效。手动增量扫描会检查虚拟目录，尽量复用未改动的文档正文。自动更新只扫描本地路径。",
                         R.drawable.ic_help_outline,
                     )
                 }
             }
         }
+    }
+    if (showExclusions) {
+        ExcludedDirsSheet(
+            paths = settings.excludedDirs,
+            scanning = scanning,
+            onDismiss = { showExclusions = false },
+            onSave = { paths ->
+                if (viewModel.repo.state.value.phase == ScanPhase.IDLE) {
+                    viewModel.setExcludedDirs(paths)
+                    showExclusions = false
+                }
+            },
+        )
     }
 }
 

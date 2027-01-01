@@ -36,7 +36,7 @@ import com.masgzy.anything.ui.theme.PaletteStyle
  *   - 筛选文字显示时长：点「所有」展开类别钮后，文字标签自动显示的时长
  *     （5 秒后消失，点击重新显示；可选不显示/3/5/10 秒/常驻）；
  *   - 结果排序：排序依据与方向独立选择，默认名称长度升序；
- *   - 悬浮分页底栏：结果超一页时底部悬浮翻页条（默认开启）；
+ *   - 悬浮导航栏：打开时使用悬浮胶囊，关闭时使用贴底导航栏；
  *   - 液态玻璃底栏：模糊、折射与高光，Android 13 以下自动使用兼容模式；
  *   - 搜索目录（SAF 文件夹选择器授权，目录清单一并持久化）；
  *   - 首次启动引导页标记。
@@ -63,7 +63,7 @@ data class AppSettings(
     /** 筛选钮文字标签显示时长（秒）：0=不自动显示，-1=常驻，>0=自动隐藏秒数。 */
     val filterLabelSeconds: Int = 5,
     val searchSort: SearchSort = SearchSort(),
-    /** 悬浮分页底栏：结果超一页时显示悬浮翻页条（默认开启）。 */
+    /** 使用悬浮导航栏（默认开启）。 */
     val showPaginator: Boolean = true,
     /** 悬浮胶囊的液态玻璃效果。 */
     val liquidGlass: Boolean = false,
@@ -79,6 +79,8 @@ data class AppSettings(
     val indexScope: IndexScope = IndexScope.FULL_DISK_ONLY,
     /** 已授权搜索目录（SAF tree URI 列表，JSON 存储持久化授权）。 */
     val searchDirs: List<String> = emptyList(),
+    /** 只用于物理扫描的主存储子目录绝对路径，与 SAF 授权独立。 */
+    val excludedDirs: List<String> = emptyList(),
     val welcomeSeen: Boolean = false,
     /** 调试日志记录等级（android.util.Log 优先级）：低于它的不进日志缓冲。 */
     val logLevel: Int = AppLogger.INFO,
@@ -186,6 +188,10 @@ class SettingsRepository(context: Context) {
             val arr = org.json.JSONArray(prefs.getString(KEY_SEARCH_DIRS, "[]") ?: "[]")
             (0 until arr.length()).map { arr.getString(it) }
         }.getOrDefault(emptyList()),
+        excludedDirs = runCatching {
+            val arr = org.json.JSONArray(prefs.getString(KEY_EXCLUDED_DIRS, "[]") ?: "[]")
+            ExcludedDirs.sanitize((0 until arr.length()).mapNotNull { arr.opt(it) as? String })
+        }.getOrDefault(emptyList()),
         welcomeSeen = prefs.getBoolean(KEY_WELCOME_SEEN, false),
         logLevel = prefs.getInt(KEY_LOG_LEVEL, AppLogger.INFO),
         autoCheckUpdates = prefs.getBoolean(KEY_AUTO_CHECK_UPDATES, true),
@@ -241,6 +247,8 @@ class SettingsRepository(context: Context) {
         prefs.edit { putString(KEY_SEARCH_DIRS, arr.toString()) }
     }
 
+    fun setExcludedDirs(paths: List<String>) = put(KEY_EXCLUDED_DIRS, org.json.JSONArray(paths).toString())
+
     fun setWelcomeSeen(v: Boolean) = put(KEY_WELCOME_SEEN, v)
 
     fun setLogLevel(v: Int) = put(KEY_LOG_LEVEL, v)
@@ -278,6 +286,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_INDEX_SCOPE = "index_scope"
         private const val KEY_SCOPED_SEARCH = "scoped_search_only" // 旧布尔开关，仅迁移读取
         private const val KEY_SEARCH_DIRS = "search_dirs"
+        private const val KEY_EXCLUDED_DIRS = "excluded_dirs"
         private const val KEY_WELCOME_SEEN = "welcome_seen"
         private const val KEY_LOG_LEVEL = "log_level"
         private const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates"

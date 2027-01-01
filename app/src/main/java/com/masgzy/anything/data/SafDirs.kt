@@ -5,9 +5,12 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import androidx.documentfile.provider.DocumentFile
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -16,25 +19,19 @@ import org.json.JSONObject
  *
  * 授权闭环参照 NPatch（GPL-3.0，见 README 致谢）：
  * 裸 [Intent.ACTION_OPEN_DOCUMENT_TREE] 选择 → 回调里
- * [takePersistableUriPermission]（READ|WRITE）→ uri 字符串进
+ * [takePersistableUriPermission]（READ）→ uri 字符串进
  * SharedPreferences（AppSettings.searchDirs）；重启后不集中校验，
  * 而是「用时重取权限 + exists() 探测」，失败即视为授权过期。
  *
  * 与 NPatch 的单输出目录不同，这里支持多目录，且要回答两个它没有的问题：
  *  1. treeUri 能否映射回物理路径（可映射且已授所有文件访问时，
  *     直接走引擎 StartScan 常规 File 遍历，快一个数量级）；
- *  2. 不可映射时的遍历：DocumentFile 树逐层 listFiles + 喂引擎 Ingest。
+ *  2. 不可映射时，每个目录查询一次元数据，完成遍历后再提交给引擎。
  */
 object SafDirs {
 
-    /** 注入条目上限（内存保护：条目 JSON 整体约 12MB 封顶）。 */
+    /** 防止提供器返回无界的目录树。超过上限不能提交残缺的替换清单。 */
     const val MAX_ENTRIES = 80_000
-
-    /** SAF 单文档读取上限：与引擎 maxParseSize（20MB）对齐。 */
-    private const val MAX_DOC_BYTES = 20L * 1024 * 1024
-
-    private val TAKE_FLAGS =
-        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 
     /** 可全文抽取的扩展名（与引擎解析分发对齐：内置 OOXML/PDF + 宿主旧版 Office）。 */
     private val DOC_EXTS = setOf("docx", "pptx", "xlsx", "pdf", "doc", "xls", "ppt", "wps")
@@ -43,7 +40,7 @@ object SafDirs {
 
     /** 重取持久化授权（NPatch 同款「用时重取」）。false = 系统已回收授权。 */
     fun retake(context: Context, uriStr: String): Boolean = try {
-        context.contentResolver.takePersistableUriPermission(Uri.parse(uriStr), TAKE_FLAGS)
+        context.contentResolver.takePersistableUriPermission(Uri.parse(uriStr), Intent.FLAG_GRANT_READ_URI_PERMISSION)
         true
     } catch (_: SecurityException) {
         false
@@ -77,7 +74,9 @@ object SafDirs {
      * 走 SAF 遍历通道。
      */
     fun treeToPath(context: Context, uriStr: String): String? = runCatching {
-        val docId = DocumentsContract.getTreeDocumentId(Uri.parse(uriStr))
+        val uri = Uri.parse(uriStr)
+        if (uri.authority != "com.android.externalstorage.documents") return@runCatching null
+        val docId = DocumentsContract.getTreeDocumentId(uri)
         val sep = docId.indexOf(':')
         if (sep <= 0) return@runCatching null
         val volume = docId.substring(0, sep)
@@ -105,73 +104,107 @@ object SafDirs {
 
     // ---- SAF 遍历 → Ingest 条目 ----
 
-    /**
-     * 遍历全部已授权目录，产出引擎 Ingest 条目 JSON。
-     *
-     * 递归用显式队列（DocumentFile.listFiles 已同步阻塞，深目录栈安全）；
-     * 文档类文件（≤20MB）读出字节后经 [extractDoc] 抽正文（宿主转调引擎
-     * ExtractDoc），其余条目只进名称/目录索引。返回 null = 遍历失败
-     * （全部授权失效）；部分目录失效时跳过该目录继续（结果里自然缺失）。
-     *
-     * @param onProgress 已收录条目数（用于 UI 进度提示）
-     */
+    class SyncFailure(message: String) : Exception(message)
+    data class Feed(val json: String, val unreadable: Int, val failed: List<String>)
+
+    private val columns = arrayOf(
+        Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+        Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED,
+    )
+
+    /** 一次查询取齐当前目录所有条目的元数据；不为每个文件再跨进程查询 4–5 次。 */
     suspend fun collectEntries(
         context: Context,
         uriStrs: List<String>,
+        file: File,
         extractDoc: (name: String, data: ByteArray) -> String?,
+        canReuse: ((String, String, Long, Long) -> Boolean)? = null,
+        merge: Boolean = false,
         onProgress: (Int) -> Unit = {},
-    ): String? = withContext(Dispatchers.IO) {
-        val arr = JSONArray()
-        var count = 0
-        var anyOk = false
-
+    ): Feed = file.outputStream().use { output ->
+        val stage = SafStage(output)
+        val failed = mutableListOf<String>()
+        val coroutine = currentCoroutineContext()
         for (uriStr in uriStrs) {
-            val root = runCatching {
-                if (!retake(context, uriStr)) return@runCatching null
-                DocumentFile.fromTreeUri(context, Uri.parse(uriStr))?.takeIf { it.exists() }
-            }.getOrNull() ?: continue
-            anyOk = true
+            coroutine.ensureActive()
+            val tree = Uri.parse(uriStr)
+            val rootId = DocumentsContract.getTreeDocumentId(tree)
+            // 与 buildDocumentUriUsingTree 完全同源。不能直接 startsWith(treeUri)，A 会误匹配 AB。
+            val prefix = DocumentsContract.buildDocumentUriUsingTree(tree, rootId).toString().substringBeforeLast('/')
+            val error = stage.source(prefix) {
+                if (!isValid(context, uriStr)) throw SyncFailure("授权已失效，请重新添加")
+                collectTree(context, tree, rootId, stage, extractDoc, canReuse, onProgress)
+            }
+            if (error != null) {
+                val reason = (error as? SyncFailure)?.message ?: "无法读取，请检查授权或文件提供器"
+                failed += "${displayName(uriStr)}：$reason"
+            }
+            onProgress(stage.count)
+        }
+        coroutine.ensureActive()
+        if (stage.sources.isEmpty()) throw SyncFailure(failed.firstOrNull() ?: "没有可同步的目录")
+        val manifest = JSONObject().put("file", file.name).put("merge", merge).put("count", stage.count)
+            .put("sources", JSONArray(stage.sources)).put("preserve", JSONArray(stage.preserve))
+        Feed(JSONObject().put("saf_stage", manifest).toString(), stage.unreadable, failed)
+    }
 
-            // 显式队列：元素 = (目录节点, 相对路径)
-            val queue = ArrayDeque<Pair<DocumentFile, String>>()
-            queue.add(root to "")
-            while (queue.isNotEmpty() && count < MAX_ENTRIES) {
-                val (dir, rel) = queue.removeFirst()
-                val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
-                for (child in children) {
-                    if (count >= MAX_ENTRIES) break
-                    val name = child.name ?: continue
-                    val childRel = "$rel$name/"
-                    val obj = JSONObject()
-                    obj.put("path", child.uri.toString())
-                    obj.put("name", name)
-                    obj.put("size", child.length())
-                    obj.put("mtime", child.lastModified())
-                    if (child.isDirectory) {
-                        obj.put("kind", "folder")
-                        arr.put(obj)
-                        count++
-                        queue.add(child to childRel)
-                    } else {
-                        obj.put("kind", "file")
-                        // 全文抽取：文档扩展名 + 大小合规才读流（普通文件只进名称索引）
-                        val ext = name.substringAfterLast('.', "").lowercase()
-                        if (ext in DOC_EXTS && child.length() in 1..MAX_DOC_BYTES) {
-                            val text = runCatching {
-                                context.contentResolver.openInputStream(child.uri)
-                                    ?.use { input -> input.readBytes() }
-                                    ?.let { bytes -> extractDoc(name, bytes) }
-                            }.getOrNull()
-                            if (!text.isNullOrEmpty()) obj.put("content", text)
+    private suspend fun collectTree(
+        context: Context, tree: Uri, rootId: String, stage: SafStage,
+        extractDoc: (String, ByteArray) -> String?, canReuse: ((String, String, Long, Long) -> Boolean)?,
+        onProgress: (Int) -> Unit,
+    ): Int {
+        val coroutine = currentCoroutineContext()
+        var unreadable = 0
+        val visited = hashSetOf(rootId)
+        val queue = ArrayDeque<String>()
+        queue.add(rootId)
+        while (queue.isNotEmpty()) {
+            coroutine.ensureActive()
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, queue.removeFirst())
+            val cursor = context.contentResolver.query(children, columns, null, null, null)
+                ?: throw SyncFailure("无法读取授权目录，请检查文件提供器后重试")
+            cursor.use {
+                if (it.extras.getBoolean(DocumentsContract.EXTRA_LOADING) || it.extras.containsKey(DocumentsContract.EXTRA_ERROR)) {
+                    throw SyncFailure("文件提供器未返回完整清单，请稍后重试")
+                }
+                val idCol = it.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
+                val nameCol = it.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = it.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
+                val sizeCol = it.getColumnIndex(Document.COLUMN_SIZE)
+                val timeCol = it.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
+                while (it.moveToNext()) {
+                    coroutine.ensureActive()
+                    val id = it.getString(idCol)?.takeIf(String::isNotEmpty) ?: throw SyncFailure("目录条目缺少标识，请稍后重试")
+                    val name = it.getString(nameCol)?.takeIf(String::isNotEmpty) ?: throw SyncFailure("目录条目缺少名称，请稍后重试")
+                    val folder = it.getString(mimeCol) == Document.MIME_TYPE_DIR
+                    if (!visited.add(id)) continue
+                    if (stage.count >= MAX_ENTRIES) throw SyncFailure("授权目录超过 $MAX_ENTRIES 项，请缩小范围后重试")
+                    val size = if (sizeCol < 0 || it.isNull(sizeCol)) 0L else it.getLong(sizeCol)
+                    val mtime = if (timeCol < 0 || it.isNull(timeCol)) 0L else it.getLong(timeCol)
+                    val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
+                    val path = uri.toString()
+                    val obj = JSONObject().put("path", path).put("name", name)
+                        .put("size", size).put("mtime", mtime).put("kind", if (folder) "folder" else "file")
+                    if (folder) queue.add(id)
+                    else if (size in 1..SafDocument.MAX_BYTES && name.substringAfterLast('.', "").lowercase() in DOC_EXTS) {
+                        if (mtime > 0 && canReuse?.invoke(path, name, size, mtime) == true) {
+                            obj.put("reuse_content", true)
+                        } else {
+                            val bytes = try {
+                                context.contentResolver.openInputStream(uri)?.use { stream -> SafDocument.read(stream, size) }
+                            } catch (_: IOException) { null }
+                            coroutine.ensureActive()
+                            if (bytes == null) unreadable++ else {
+                                val text = extractDoc(name, bytes)
+                                if (!text.isNullOrEmpty()) obj.put("content", text)
+                            }
                         }
-                        arr.put(obj)
-                        count++
                     }
-                    if (count % 500 == 0) onProgress(count)
+                    stage.append(obj.toString())
+                    if (stage.count % 100 == 0) onProgress(stage.count)
                 }
             }
-            onProgress(count)
         }
-        if (!anyOk) null else arr.toString()
+        return unreadable
     }
 }

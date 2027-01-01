@@ -8,8 +8,8 @@
 //! 剪枝规则（Go `filterDir` 同款）：
 //! - 隐藏目录/文件（`.` 前缀）；
 //! - `LOST.DIR` / `lost+found` / `proc` / `sys` / `dev`；
-//! - `Android/data`、`Android/obb`（其他应用私有目录，即使持有
-//!   MANAGE_EXTERNAL_STORAGE 也不可访问）。
+//! - `Android/obb`，以及默认跳过 `Android/data`。宿主可在传统存储模式下
+//!   启用 `Android/data` 的普通遍历（进程仍受系统存储权限限制）。
 //!
 //! 符号链接语义（与 Go 一致）：`DirEntry::file_type()` 不跟随符号链接，
 //! 指向目录的符号链接按"文件"回调（lstat 数据），天然免疫符号链接环。
@@ -122,13 +122,13 @@ impl DirQueue {
 // ---------------------------------------------------------------- 剪枝
 
 /// 目录剪枝规则（Go `filterDir` 逐条对齐，含测试覆盖）。
-pub fn filter_dir(path: &Path, name: &str) -> bool {
+pub fn filter_dir(path: &Path, name: &str, include_android_data: bool) -> bool {
     if name.starts_with('.') {
         return true;
     }
     match name {
         "LOST.DIR" | "lost+found" | "proc" | "sys" | "dev" => true,
-        "data" | "obb" => path
+        "data" | "obb" if name == "obb" || !include_android_data => path
             .parent()
             .and_then(|p| p.file_name())
             .is_some_and(|n| n == "Android"),
@@ -151,9 +151,28 @@ fn mtime_millis(md: &std::fs::Metadata) -> i64 {
 ///
 /// 根语义（Go `traverse` 同款）：根可以是文件（单文件回调后跳过）；
 /// 根目录不存在/无权限时静默跳过（os.Stat 错误路径同款）。
-pub fn traverse(roots: &[String], workers: usize, cancel: &AtomicBool, hooks: &WalkHooks) -> bool {
+pub fn traverse(
+    roots: &[String],
+    workers: usize,
+    cancel: &AtomicBool,
+    hooks: &WalkHooks,
+    include_android_data: bool,
+) -> bool {
+    traverse_filtered(roots, workers, cancel, hooks, include_android_data, &[])
+}
+
+pub(crate) fn traverse_filtered(
+    roots: &[String],
+    workers: usize,
+    cancel: &AtomicBool,
+    hooks: &WalkHooks,
+    include_android_data: bool,
+    exclude_dirs: &[String],
+) -> bool {
     let workers = workers.max(1);
     let queue = DirQueue::new();
+    // 根可能位于排除树内部；递归时只需匹配剪枝入口。
+    let excluded: std::collections::HashSet<&Path> = exclude_dirs.iter().map(Path::new).collect();
 
     let mut root_dirs: Vec<DirRecord> = Vec::new();
     for root in roots {
@@ -162,6 +181,9 @@ pub fn traverse(roots: &[String], workers: usize, cancel: &AtomicBool, hooks: &W
             return true;
         }
         let path = PathBuf::from(root);
+        if excluded.iter().any(|dir| path.starts_with(dir)) {
+            continue;
+        }
         // 根跟随符号链接（Go 用 os.Stat 而非 lstat）
         match std::fs::metadata(&path) {
             Ok(md) if md.is_dir() => {
@@ -183,15 +205,18 @@ pub fn traverse(roots: &[String], workers: usize, cancel: &AtomicBool, hooks: &W
         }
     }
     // 根目录自身批量入目录名索引（Go traverse 循环后 AddBatch(rootDirs) 同位）
-    if !root_dirs.is_empty() {
-        (hooks.on_dirs_batch)(&root_dirs);
+    if root_dirs.is_empty() {
+        // 监听通常只送单文件或已删除的路径，不为空队列创建遍历线程。
+        return cancel.load(Ordering::Relaxed);
     }
+    (hooks.on_dirs_batch)(&root_dirs);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
                 while let Some(dir) = queue.pop() {
-                    let cancelled_now = walk_dir(&dir, cancel, hooks, &queue);
+                    let cancelled_now =
+                        walk_dir(&dir, cancel, hooks, &queue, include_android_data, &excluded);
                     queue.done_one();
                     if cancelled_now || cancel.load(Ordering::Relaxed) {
                         queue.stop();
@@ -211,7 +236,14 @@ pub fn traverse(roots: &[String], workers: usize, cancel: &AtomicBool, hooks: &W
 /// 目录记录语义（对齐 Go）：子目录的名字记录由**父目录的 ReadDir 结果**
 /// 负责（即使子目录稍后 read_dir 失败也已在册）；目录自身的 seen 记录
 /// 则在本目录 read_dir 成功后写入（失败目录按"本轮未见到"清除）。
-fn walk_dir(dir: &Path, cancel: &AtomicBool, hooks: &WalkHooks, queue: &DirQueue) -> bool {
+fn walk_dir(
+    dir: &Path,
+    cancel: &AtomicBool,
+    hooks: &WalkHooks,
+    queue: &DirQueue,
+    include_android_data: bool,
+    excluded: &std::collections::HashSet<&Path>,
+) -> bool {
     if cancel.load(Ordering::Relaxed) {
         return true;
     }
@@ -242,7 +274,8 @@ fn walk_dir(dir: &Path, cancel: &AtomicBool, hooks: &WalkHooks, queue: &DirQueue
 
         let Ok(ft) = child.file_type() else { continue };
         if ft.is_dir() {
-            if filter_dir(&sub, &name_str) {
+            if filter_dir(&sub, &name_str, include_android_data) || excluded.contains(sub.as_path())
+            {
                 continue;
             }
             // 子目录名字记录在父目录的条目元数据上取一次 lstat，
@@ -297,6 +330,7 @@ mod tests {
 
     #[test]
     fn filter_dir_rules_match_go() {
+        let filter_dir = |path: &Path, name: &str| super::filter_dir(path, name, false);
         assert!(filter_dir(Path::new("/a/.git"), ".git"));
         assert!(filter_dir(Path::new("/a/LOST.DIR"), "LOST.DIR"));
         assert!(filter_dir(Path::new("/a/lost+found"), "lost+found"));
@@ -349,7 +383,13 @@ mod tests {
             on_error: &|e| panic!("不应有错误: {e}"),
         };
         let cancel = AtomicBool::new(false);
-        let cancelled = traverse(&[root.to_string_lossy().into_owned()], 4, &cancel, &hooks);
+        let cancelled = traverse(
+            &[root.to_string_lossy().into_owned()],
+            4,
+            &cancel,
+            &hooks,
+            false,
+        );
         assert!(!cancelled);
         assert_eq!(
             files.load(Ordering::Relaxed),
@@ -382,7 +422,7 @@ mod tests {
             f.to_string_lossy().into_owned(),
             "/nonexistent-path-xyz".to_string(), // 静默跳过
         ];
-        assert!(!traverse(&roots, 2, &cancel, &hooks));
+        assert!(!traverse(&roots, 2, &cancel, &hooks, false));
         assert_eq!(files.load(Ordering::Relaxed), 1);
     }
 
@@ -405,6 +445,7 @@ mod tests {
             2,
             &cancel,
             &hooks,
+            false,
         );
         assert!(cancelled);
         assert_eq!(files.load(Ordering::Relaxed), 0);
@@ -428,7 +469,7 @@ mod tests {
         // 直接单测 walk_dir：不存在目录 → 错误回调一次，不 panic
         let q = DirQueue::new();
         let cancel = AtomicBool::new(false);
-        let r = walk_dir(&missing, &cancel, &hooks, &q);
+        let r = walk_dir(&missing, &cancel, &hooks, &q, false, &Default::default());
         assert!(!r);
         assert_eq!(errors.load(Ordering::Relaxed), 1);
     }

@@ -130,10 +130,10 @@ fun LogScreen(onBack: () -> Unit) {
             if (entries.isEmpty()) {
                 Box(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
                     if (mochi) {
-                        MochiEmptyState(title = "暂无日志", message = "索引/搜索操作后这里会记录运行轨迹")
+                        MochiEmptyState(title = "暂无日志", message = "当前等级和筛选条件下没有日志。")
                     } else {
                         AppText(
-                            "暂无日志\n索引/搜索操作后这里会记录运行轨迹",
+                            "当前等级和筛选条件下没有日志。",
                             style = if (miuix) MiuixTheme.textStyles.body2 else MaterialTheme.typography.bodyMedium,
                             color = colors.onSurfaceVariant,
                             textAlign = TextAlign.Center,

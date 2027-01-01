@@ -278,6 +278,43 @@ pub extern "system" fn Java_com_masgzy_anything_rust_RustEngine_isScanning(
 
 // ---------------------------------------------------------------- 查询与统计
 
+/// Kotlin: `external fun trimMemory(handle: Long)`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_masgzy_anything_rust_RustEngine_trimMemory(
+    mut env: JNIEnv,
+    _obj: JClass,
+    handle: jlong,
+) {
+    if let Err(msg) = guarded("trimMemory", || {
+        with_engine(handle, |eng| {
+            eng.trim_memory();
+            Ok(())
+        })
+    }) {
+        throw(&mut env, &msg);
+    }
+}
+
+/// Kotlin: `external fun watchDirectories(handle: Long): String`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_masgzy_anything_rust_RustEngine_watchDirectories(
+    mut env: JNIEnv,
+    _obj: JClass,
+    handle: jlong,
+) -> jstring {
+    match guarded("watchDirectories", || {
+        with_engine(handle, |eng| eng.watch_directories())
+    }) {
+        Ok(s) => env
+            .new_string(s)
+            .map_or(std::ptr::null_mut(), |j| j.into_raw()),
+        Err(msg) => {
+            throw(&mut env, &msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Kotlin: `external fun stats(handle: Long): String`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_masgzy_anything_rust_RustEngine_stats<'local>(
@@ -350,6 +387,65 @@ pub extern "system" fn Java_com_masgzy_anything_rust_RustEngine_searchPage<'loca
     }
 }
 
+/// Kotlin: `searchPageCancellable(handle, requestJson, AtomicBoolean): String?`.
+/// null 无异常表示请求被取消；旧 searchPage 的 ABI 和 JSON 均不变。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_masgzy_anything_rust_RustEngine_searchPageCancellable<'local>(
+    mut env: JNIEnv<'local>,
+    _obj: JClass<'local>,
+    handle: jlong,
+    request_json: JString<'local>,
+    cancelled: JObject<'local>,
+) -> jstring {
+    let Some(request) = jstr(&mut env, &request_json) else {
+        return std::ptr::null_mut();
+    };
+    let output = guarded("searchPageCancellable", || {
+        if cancelled.is_null() {
+            return Err("core: 缺少搜索取消标志".to_string());
+        }
+        let method = env
+            .get_method_id("java/util/concurrent/atomic/AtomicBoolean", "get", "()Z")
+            .map_err(|e| format!("core: 无法访问搜索取消标志: {e}"))?;
+        let mut error = None;
+        let result = with_engine(handle, |eng| {
+            eng.search_page_cancellable(&request, &mut || {
+                // AtomicBoolean 是 JNI 形参的声明类型；get 是无参、返回 boolean 的 final 方法。
+                let value = unsafe {
+                    env.call_method_unchecked(
+                        &cancelled,
+                        method,
+                        jni::signature::ReturnType::Primitive(jni::signature::Primitive::Boolean),
+                        &[],
+                    )
+                }
+                .and_then(|value| value.z());
+                match value {
+                    Ok(value) => value,
+                    Err(e) => {
+                        error = Some(e);
+                        true
+                    }
+                }
+            })
+        });
+        if let Some(e) = error {
+            return Err(format!("core: 搜索取消标志读取失败: {e}"));
+        }
+        result
+    });
+    match output {
+        Ok(Some(json)) => env
+            .new_string(json)
+            .map_or(std::ptr::null_mut(), |s| s.into_raw()),
+        Ok(None) => std::ptr::null_mut(),
+        Err(msg) => {
+            throw(&mut env, &msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 变更通道
 
 /// Kotlin: `external fun removePaths(handle: Long, pathsJson: String): String`
@@ -394,6 +490,31 @@ pub extern "system" fn Java_com_masgzy_anything_rust_RustEngine_addDocumentText<
         with_engine(handle, |eng| eng.add_document_text(&p, &t))
     }) {
         throw(&mut env, &msg);
+    }
+}
+
+/// 可选加速路径，失败时宿主重新读取文档。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_masgzy_anything_rust_RustEngine_canReuseSaf<'local>(
+    mut env: JNIEnv<'local>,
+    _obj: JClass<'local>,
+    handle: jlong,
+    path: JString<'local>,
+    name: JString<'local>,
+    size: jlong,
+    mtime: jlong,
+) -> jboolean {
+    let (Some(p), Some(n)) = (jstr(&mut env, &path), jstr(&mut env, &name)) else {
+        return 0;
+    };
+    match guarded("canReuseSaf", || {
+        with_engine(handle, |eng| Ok(eng.can_reuse_saf(&p, &n, size, mtime)))
+    }) {
+        Ok(hit) => hit as jboolean,
+        Err(msg) => {
+            throw(&mut env, &msg);
+            0
+        }
     }
 }
 

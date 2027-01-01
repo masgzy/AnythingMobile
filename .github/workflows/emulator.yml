@@ -4,7 +4,7 @@ name: Android Emulator
 # 系统服务与真实生命周期，这一层只能靠模拟器补齐。
 #
 # 流程：构建 Rust 引擎 .so -> debug APK -> GitHub 托管 runner（自带 KVM 嵌套
-# 虚拟化）启动 API 31 x86_64 模拟器 -> 授权存储 -> 启动冒烟（进程存活
+# 虚拟化）启动 x86_64 模拟器（默认 API 31，可手动选 API 27）-> 授权存储 -> 启动冒烟（进程存活
 # + logcat 无崩溃指纹 + 截图）-> connectedDebugAndroidTest。
 #
 # 触发策略：仅当代码/构建脚本/workflow 本身变动才跑（改 README 不浪费
@@ -20,20 +20,23 @@ on:
       - ".github/workflows/emulator.yml"
   pull_request:
   workflow_dispatch:
+    inputs:
+      api_level:
+        description: Android API（27 用于 Mochi 旧版弹窗回归）
+        type: choice
+        options: ['31', '27']
+        default: '31'
 
 # 与 ci.yml 的 ci- 前缀分开：两个 workflow 并行互不取消
 concurrency:
-  group: emulator-${{ github.ref }}
+  group: emulator-${{ github.ref }}-${{ inputs.api_level || '31' }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
-  # API 31 (Android 12) x86_64：minSdk 24 之上，启动速度与稳定性均衡；
-  # MANAGE_EXTERNAL_STORAGE 的 appops 授权在该版本可用。
-  # 未来需要多版本矩阵时，把这两个值换成 matrix 变量即可。
-  SYS_IMAGE: system-images;android-31;google_apis;x86_64
+  SYS_IMAGE: system-images;android-${{ inputs.api_level || '31' }};google_apis;x86_64
   AVD_NAME: anything-ci
 
 jobs:
@@ -185,7 +188,12 @@ jobs:
           adb install -r -t "$APK"
           # 安装后才有 UID，首次启动前授予存储权限。
           adb shell pm grant "$PKG" android.permission.READ_EXTERNAL_STORAGE
-          adb shell appops set --uid "$PKG" MANAGE_EXTERNAL_STORAGE allow
+          SDK=$(adb shell getprop ro.build.version.sdk | tr -d '\r')
+          if [ "$SDK" -ge 30 ]; then
+            adb shell appops set --uid "$PKG" MANAGE_EXTERNAL_STORAGE allow
+          else
+            adb shell pm grant "$PKG" android.permission.WRITE_EXTERNAL_STORAGE
+          fi
           adb logcat -c
           adb shell am start -W -n "$PKG/com.masgzy.anything.MainActivity" | tee /tmp/am-start.txt
           grep -q "Status: ok" /tmp/am-start.txt || { echo "am start 启动失败"; exit 1; }

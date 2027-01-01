@@ -160,6 +160,17 @@ impl DocInfo {
 }
 
 impl Inner {
+    fn import_record(&mut self, row: &NameRecord) {
+        if row.path.is_empty() {
+            return;
+        }
+        let name = row
+            .display
+            .as_deref()
+            .unwrap_or_else(|| crate::textutil::base_name(&row.path));
+        self.insert_named(&row.path, name, row.size, row.mtime);
+    }
+
     /// 按给定显示名插入（同路径先删旧记录）。调用方需持有写锁。
     fn insert_named(&mut self, path: &str, name: &str, size: i64, mtime: i64) {
         let lower = crate::textutil::lower_simple(name);
@@ -261,6 +272,67 @@ pub(crate) enum Change {
 /// 仅在编码一张表时借用读锁，不克隆路径或构造整张 NameRecord 数组。
 pub(crate) struct SnapshotRows<'a>(pub &'a NameIndex);
 
+/// 解码期间直接建倒排表，整份快照校验通过后才移动给正式索引。
+#[derive(Default)]
+pub(crate) struct RestoredRows(Inner);
+
+impl<'de> serde::Deserialize<'de> for RestoredRows {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Rows;
+        impl<'de> serde::de::Visitor<'de> for Rows {
+            type Value = RestoredRows;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("名称快照条目数组")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut rows = Inner::default();
+                // 小表原地恢复；大表用一个工作线程建倒排表，解压和解析无需等待插入。
+                for _ in 0..4096 {
+                    let Some(row) = seq.next_element::<NameRecord>()? else {
+                        return Ok(RestoredRows(rows));
+                    };
+                    rows.import_record(&row);
+                }
+                std::thread::scope(|scope| -> Result<(), A::Error> {
+                    const BATCH: usize = 1024;
+                    let (send, recv) = std::sync::mpsc::sync_channel::<Vec<NameRecord>>(2);
+                    let builder = std::thread::Builder::new().name("snapshot-index".into());
+                    let worker = builder.spawn_scoped(scope, || {
+                        for batch in recv {
+                            for row in batch {
+                                rows.import_record(&row);
+                            }
+                        }
+                    });
+                    let mut batch = Vec::with_capacity(BATCH);
+                    while let Some(row) = seq.next_element::<NameRecord>()? {
+                        batch.push(row);
+                        if batch.len() == BATCH {
+                            send.send(batch).map_err(serde::de::Error::custom)?;
+                            batch = Vec::with_capacity(BATCH);
+                        }
+                    }
+                    if !batch.is_empty() {
+                        send.send(batch).map_err(serde::de::Error::custom)?;
+                    }
+                    drop(send);
+                    worker
+                        .map_err(serde::de::Error::custom)?
+                        .join()
+                        .map_err(|_| serde::de::Error::custom("恢复名称索引失败"))
+                })?;
+                Ok(RestoredRows(rows))
+            }
+        }
+        decoder.deserialize_seq(Rows)
+    }
+}
+
 impl serde::Serialize for SnapshotRows<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
@@ -341,17 +413,105 @@ impl NameIndex {
     }
 
     pub(crate) fn prune_unseen(&self, keep_saf: bool) -> usize {
+        self.prune_unseen_where(|path| !keep_saf || !path.starts_with("content://"))
+    }
+
+    /// 普通文件事件走路径哈希表，避免每次写入都持写锁遍历整个索引。
+    pub(crate) fn prune_changed(&self, paths: &[&str], subtrees: &[String]) -> Vec<String> {
+        let mut inner = self.inner.write().unwrap();
+        let mut removed = Vec::new();
+        let mut prune = |inner: &mut Inner, id: u32| {
+            if let Some(doc) = &inner.docs[id as usize]
+                && doc.seen != inner.scan
+            {
+                removed.push(doc.path.to_string());
+                inner.remove(id);
+            }
+        };
+        for path in paths {
+            if let Some(&id) = inner.by_path.get(*path) {
+                prune(&mut inner, id);
+            }
+        }
+        if !subtrees.is_empty() {
+            for id in 0..inner.docs.len() {
+                if inner.docs[id].as_ref().is_some_and(|doc| {
+                    // 子树前缀含末尾斜杠，已去掉重叠范围；只需检查前驱，A 不匹配 AB。
+                    let next = subtrees.partition_point(|dir| dir.as_str() <= doc.path.as_ref());
+                    next > 0 && doc.path.starts_with(&subtrees[next - 1])
+                }) {
+                    prune(&mut inner, id as u32);
+                }
+            }
+        }
+        removed
+    }
+
+    pub(crate) fn prune_unseen_where(&self, in_scope: impl Fn(&str) -> bool) -> usize {
         let mut inner = self.inner.write().unwrap();
         let mut removed = 0;
         for id in 0..inner.docs.len() {
-            if inner.docs[id].as_ref().is_some_and(|doc| {
-                doc.seen != inner.scan && !(keep_saf && doc.path.starts_with("content://"))
-            }) {
+            if inner.docs[id]
+                .as_ref()
+                .is_some_and(|doc| doc.seen != inner.scan && in_scope(&doc.path))
+            {
                 inner.remove(id as u32);
                 removed += 1;
             }
         }
         removed
+    }
+
+    pub(crate) fn matches_named(&self, path: &str, name: &str, size: i64, mtime: i64) -> bool {
+        let inner = self.inner.read().unwrap();
+        inner
+            .by_path
+            .get(path)
+            .and_then(|&id| inner.docs[id as usize].as_ref())
+            .is_some_and(|doc| doc.name.as_ref() == name && doc.size == size && doc.mtime == mtime)
+    }
+
+    /// SAF 的路径是 URI，显示名变化时即使大小、时间没变也要重建倒排。
+    pub(crate) fn scan_named(&self, path: &str, name: &str, size: i64, mtime: i64) -> Change {
+        let mut inner = self.inner.write().unwrap();
+        let scan = inner.scan;
+        let existing = inner.by_path.get(path).copied();
+        if let Some(id) = existing {
+            let doc = inner.docs[id as usize].as_mut().unwrap();
+            if doc.name.as_ref() == name {
+                doc.seen = scan;
+                if doc.size == size && doc.mtime == mtime {
+                    return Change::Unchanged;
+                }
+                doc.size = size;
+                doc.mtime = mtime;
+                return Change::Updated;
+            }
+        }
+        inner.insert_named(path, name, size, mtime);
+        if existing.is_some() {
+            Change::Updated
+        } else {
+            Change::Added
+        }
+    }
+
+    /// 混合重建时仅复制需要保留的虚拟项，不为全部物理文件创建待删路径副本。
+    pub(crate) fn reset_physical(&self) {
+        let mut inner = self.inner.write().unwrap();
+        let mut kept = Inner {
+            kind: inner.kind,
+            ..Default::default()
+        };
+        for doc in inner
+            .docs
+            .iter()
+            .flatten()
+            .filter(|d| d.path.starts_with("content://"))
+        {
+            kept.insert_named(&doc.path, &doc.name, doc.size, doc.mtime);
+        }
+        *inner = kept;
     }
 
     pub(crate) fn missing_paths(&self, paths: &HashSet<String>) -> Vec<String> {
@@ -432,6 +592,31 @@ impl NameIndex {
             }
         }
         (sizes, mtimes, found)
+    }
+
+    /// 浅层优先，同层优先最近变化的目录。复用已有目录索引，不二次遍历存储。
+    pub(crate) fn watch_candidates(&self, limit: usize) -> Vec<String> {
+        let inner = self.inner.read().unwrap();
+        let mut best = std::collections::BinaryHeap::with_capacity(limit + 1);
+        for doc in inner
+            .docs
+            .iter()
+            .flatten()
+            .filter(|d| d.path.starts_with('/'))
+        {
+            let depth = doc.path.bytes().filter(|&b| b == b'/').count();
+            let key = (depth, std::cmp::Reverse(doc.mtime), doc.path.as_ref());
+            if best.len() < limit || best.peek().is_some_and(|worst| key < *worst) {
+                best.push(key);
+                if best.len() > limit {
+                    best.pop();
+                }
+            }
+        }
+        best.into_sorted_vec()
+            .into_iter()
+            .map(|(_, _, path)| path.to_owned())
+            .collect()
     }
 
     /// 已索引条目数。
@@ -596,6 +781,13 @@ impl NameIndex {
             .collect()
     }
 
+    pub(crate) fn install_snapshot(&self, mut rows: RestoredRows) {
+        if let Ok(mut inner) = self.inner.write() {
+            rows.0.kind = inner.kind;
+            *inner = rows.0;
+        }
+    }
+
     /// 恢复时优先使用显式显示名，未存储时退回路径末段。
     pub fn import_records(&self, recs: &[NameRecord]) {
         if recs.is_empty() {
@@ -605,14 +797,7 @@ impl NameIndex {
             inner.docs.reserve(recs.len());
             inner.by_path.reserve(recs.len());
             for r in recs {
-                if r.path.is_empty() {
-                    continue;
-                }
-                let base = r
-                    .display
-                    .as_deref()
-                    .unwrap_or_else(|| crate::textutil::base_name(&r.path));
-                inner.insert_named(&r.path, base, r.size, r.mtime);
+                inner.import_record(r);
             }
         }
     }

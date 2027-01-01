@@ -2,6 +2,13 @@
 pub use crate::sort::{SortItem, SortKey};
 use crate::types::FileHit;
 
+/// JNI 层提供请求独立的探针；`None` 表示本次工作被取消，不是空结果。
+pub(crate) type CancelProbe<'a> = &'a mut dyn FnMut() -> bool;
+
+pub(crate) fn checkpoint(cancel: &mut CancelProbe<'_>) -> Option<()> {
+    (!cancel()).then_some(())
+}
+
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tab {

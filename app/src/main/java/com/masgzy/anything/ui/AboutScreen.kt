@@ -16,6 +16,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -38,8 +39,8 @@ import ui.feice.mochi.list.MochiListSection
 import ui.feice.mochi.theme.MochiTheme
 
 private const val LICENSE = "GPL-3.0 开源许可"
-private const val TAGLINE = "search everything on Android"
-private const val CREDITS = "致敬 SincereXIA 的原版 Anything\n本应用为开源重写版本\n文件夹选择器与液态玻璃底栏参考 NPatch（GPL-3.0）"
+private const val TAGLINE = "Android 本地文件搜索"
+private const val CREDITS = "致敬 SumStudio / SincereXIA 的原版 Anything\n文件夹选择器与液态玻璃底栏参考 NPatch（GPL-3.0）"
 
 /** 设置页底部的关于分区。 */
 @Composable
@@ -69,6 +70,7 @@ private fun AboutMochi(modifier: Modifier, onOpenRepository: () -> Unit) {
         }
         MochiText("Anything", style = type.largeTitle, color = p.onSurface)
         MochiText(TAGLINE, style = type.subhead, color = p.onSurfaceVariant)
+        AppText(stringResource(R.string.powered_by), style = type.footnote, color = p.onSurfaceVariant)
         MochiListSection(modifier = Modifier.padding(top = 8.dp), footer = CREDITS) {
             MochiListRow(title = "版本", subtitle = "v${BuildConfig.VERSION_NAME} · $LICENSE")
             MochiListRow(
@@ -97,6 +99,7 @@ private fun AboutMaterial(modifier: Modifier, onOpenRepository: () -> Unit) {
                 }
                 Text("Anything", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
                 Text(TAGLINE, style = MaterialTheme.typography.bodyLarge)
+                Text(stringResource(R.string.powered_by), style = MaterialTheme.typography.bodySmall)
                 Text("v${BuildConfig.VERSION_NAME} · $LICENSE", style = MaterialTheme.typography.labelLarge)
             }
         }
@@ -121,6 +124,7 @@ private fun AboutMiuix(modifier: Modifier, onOpenRepository: () -> Unit) {
         }
         MiuixText("Anything", style = type.title2)
         MiuixText(TAGLINE, style = type.footnote1, color = colors.onSurfaceVariantSummary, textAlign = TextAlign.Center)
+        MiuixText(stringResource(R.string.powered_by), style = type.footnote2, color = colors.onSurfaceVariantSummary)
         MiuixCard(modifier = Modifier.fillMaxWidth()) {
             BasicComponent(title = "版本", summary = "v${BuildConfig.VERSION_NAME} · $LICENSE")
             MiuixDivider(Modifier.padding(horizontal = 16.dp))

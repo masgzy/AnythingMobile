@@ -144,7 +144,7 @@ fn read_filter_value(s: &[char]) -> (String, usize) {
 }
 
 /// 查询级过滤器。语法和 UI 快筛取交集，在排序、计数和截断之前执行。
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HitFilter {
     types: Vec<String>,
     dirs: Vec<String>,
@@ -165,6 +165,21 @@ impl HitFilter {
                 .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
                 .collect(),
         }
+    }
+
+    /// 缓存会持有独立的一份过滤器；按容量对堆空间作保守估算。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let strings = (self.types.capacity() + self.dirs.capacity()) * size_of::<String>();
+        let buckets = self.extensions.capacity() * (size_of::<String>() * 2 + 2);
+        strings
+            + buckets
+            + self
+                .types
+                .iter()
+                .chain(&self.dirs)
+                .chain(&self.extensions)
+                .map(String::capacity)
+                .sum::<usize>()
     }
 
     pub fn matches(&self, path: &str, name: &str, folder: bool) -> bool {

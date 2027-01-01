@@ -75,8 +75,9 @@ Android 产物为 `libanything.so`，16 KiB 页对齐。已核对 [alpha32+sig �
 
 ## 与宿主的契约
 
-- ABI 2 新增 `searchPage(handle, requestJson)`，保留旧 `search` 混合查询和 `FileHit` 字段；
-- `ingest` 接收数组时替换整个主索引，接收 `{"saf":[...]}` 时只替换 `content://` 来源。全盘与虚拟目录混合时，物理增量扫描传 `keep_saf: true`，虚拟目录由手动同步刷新；
+- 当前 ABI 3：增加局部变更和排除路径、单轮并发上限、监听目录候选、内存回收、可取消分页和 SAF 分批接口。保留 ABI 2 引入的 `searchPage(handle, requestJson)`、旧 `search` 混合查询和 `FileHit` 字段；v4 名称快照格式未变；
+- `startScan` 始终传原始 `roots`。可选 `changes` 只在增量模式接受，限制为根内 1–256 个绝对路径；普通文件按哈希表清理，旧目录按路径边界清理子树。`exclude_dirs` 优先于显式根和变更路径，`worker_limit` 不得突破引擎并发上限；
+- `ingest` 兼容旧数组和 `{"saf":[...]}`；Android 端通过 `saf_stage` 描述私有 JSONL 清单，分批读入正文、按来源处理失败，详见[同步协议](../docs/architecture.md#saf-分批同步)。混合模式物理扫描传 `keep_saf: true`，虚拟目录由手动同步刷新；
 - 空闲时的批量删除只清理成功删除的路径并登记一次快照。扫描中断后暂缓保存，避免后续扩展表更新把不完整的主表写回磁盘；
 - JNI 符号 `Java_com_masgzy_anything_rust_RustEngine_*` 与
   `app/.../rust/RustEngine.kt` 双侧同步（`ABI_VERSION` 锁版本）；
@@ -102,7 +103,7 @@ Android 产物为 `libanything.so`，16 KiB 页对齐。已核对 [alpha32+sig �
 
 正文按空白分词并要求所有词同时出现。每个词均不超过两个字符时，倒排命中精确；更长的词须验证正文，
 排除相邻字符对分散在不同位置的假阳性。找到下一页第一个真实命中后可以停止，仍有候选时 `total_exact=false`。
-长词深页会重新核验前面的命中，不能保证与首页等速。全文基准不包含在上表中。
+`searchPageCancellable` 通过每次请求独立的取消标志提前停止正文核验；取消返回 null，不等价于零命中。连续翻页可复用同一查询的排序候选、已核验命中和进度。只缓存一个长词查询，估算上限 8 MiB，超限或正在扫描时仍可翻页，但会重新核验。全文基准不包含在上表中。
 
 ## 模块地图
 
@@ -120,6 +121,9 @@ engine/
     ├── types.rs        # JSON 契约（与 Go tag 一一对应）
     ├── error.rs        # "core: ..." 前缀错误
     ├── engine.rs       # 状态机（扫描/索引/搜索/注入/外部通道/统计/搜索缓存）
+    ├── engine/saf.rs   # 授权树来源、清单校验与流式读取
+    ├── engine/staged_content.rs # 全文库并行准备、首次访问及关闭时汇合
+    ├── fts/saf.rs      # 流式写入、失效正文清理与失败回滚
     ├── walker.rs       # 全深度并行遍历（批次钩子，Go dirWalker 同款）
     ├── nameindex.rs    # 2-gram 稀疏集合/位图、槽位回收与增量标记
     ├── search_page.rs  # 分页请求、响应和页边界选择

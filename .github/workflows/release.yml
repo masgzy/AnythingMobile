@@ -41,7 +41,13 @@ jobs:
       - name: Rename unsigned APKs to stable public filenames
         run: |
           VERSION=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -1)
-          test "v$VERSION" = "$GITHUB_REF_NAME"
+          # alpha30/31 将 alpha 后的整个字符串转数字，无法识别「32+sig」。
+          # 此后的 GitHub 标签不要带 +sig；APK 版本名仍可保留签名标记。
+          test -n "$VERSION"
+          [[ "$GITHUB_REF_NAME" == "v${VERSION%+sig}" ]] || {
+            echo "::error::Expected release tag v${VERSION%+sig} (without the APK signature suffix)"
+            exit 1
+          }
           test -s "docs/releases/$GITHUB_REF_NAME.md"
           ROOT=app/build/outputs/apk
           mkdir -p "$ROOT/renamed"

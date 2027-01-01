@@ -490,9 +490,10 @@ internal fun ErrorBanner(message: String) {
 }
 
 @Composable
-internal fun PermissionCard(onRequest: () -> Unit, onAppDetails: () -> Unit) {
+internal fun PermissionCard(requiresAllFilesAccess: Boolean, onRequest: () -> Unit, onAppDetails: () -> Unit) {
     SearchMessageCard(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-        AppText("需要“所有文件访问”权限才能建立全盘索引", style = searchBodyStyle())
+        val permission = if (requiresAllFilesAccess) "「所有文件访问」权限" else "「存储空间」权限"
+        AppText("授予${permission}后可索引共享存储；也可以在「目录」页选择仅索引指定目录。", style = searchBodyStyle())
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AppButton(onClick = onRequest) { AppText("去授权") }

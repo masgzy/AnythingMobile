@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -45,12 +46,12 @@ import ui.feice.mochi.basic.MochiPageControl
 import ui.feice.mochi.list.MochiListIconTile
 import ui.feice.mochi.theme.MochiTheme
 
-private data class WelcomeStep(val icon: Int, val title: String, val summary: String)
+private data class WelcomeStep(val icon: Int, val title: String, val summary: String? = null)
 
 private val welcomeSteps = listOf(
-    WelcomeStep(R.drawable.ic_search, "Search Anything", "快速搜索设备上的文件与目录。"),
-    WelcomeStep(R.drawable.ic_description, "全文索引", "不只是文件名，还可以索引和搜索 Office 文档正文。"),
-    WelcomeStep(R.drawable.ic_check_circle, "欢迎使用 Anything", "Powered by Go & Kotlin · 开源"),
+    WelcomeStep(R.drawable.ic_search, "本地文件搜索", "按文件名或目录名搜索设备上的内容。"),
+    WelcomeStep(R.drawable.ic_description, "文档正文搜索", "还可以搜索支持的 Office、WPS（.wps）和 PDF 文档正文。"),
+    WelcomeStep(R.drawable.ic_check_circle, "欢迎使用 Anything"),
 )
 
 @Composable
@@ -154,7 +155,7 @@ private fun WelcomePage(step: WelcomeStep, miuix: Boolean) {
                 textAlign = TextAlign.Center,
             )
             AppText(
-                step.summary,
+                step.summary ?: stringResource(R.string.powered_by),
                 style = when {
                     mochi -> MochiTheme.textStyles.body
                     miuix -> MiuixTheme.textStyles.body1

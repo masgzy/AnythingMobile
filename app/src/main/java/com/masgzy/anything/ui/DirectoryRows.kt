@@ -1,5 +1,6 @@
 package com.masgzy.anything.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
@@ -55,7 +56,7 @@ internal fun DirectoryPermissionRow(uriStr: String, onRemove: () -> Unit) {
     val subtitle = if (valid) {
         SafDirs.treeToPath(context, uriStr) ?: SafDirs.subPath(uriStr)
     } else {
-        "授权已失效（目录被移动或权限被回收），请删除后重新添加"
+        "授权已失效，请移除记录后重新添加（不删除原文件）"
     }
     val icon = if (valid) R.drawable.ic_folder else R.drawable.ic_folder_off
     if (LocalUiMode.current == DesignStyle.MOCHI) {
@@ -128,6 +129,31 @@ internal fun DirectoryScopeRow(title: String, desc: String, selected: Boolean, o
 }
 
 @Composable
+internal fun DirectoryExclusionRow(count: Int, onClick: () -> Unit) {
+    val title = "排除目录"
+    val summary = if (count == 0) "选择本地扫描时要跳过的目录" else "本地扫描跳过 $count 个目录及其子目录"
+    val icon = R.drawable.ic_folder_off
+    when (LocalUiMode.current) {
+        DesignStyle.MOCHI -> MochiListRow(
+            title = title, subtitle = summary, chevron = true, onClick = onClick,
+            leading = { MochiPageIcon(icon) },
+        )
+        DesignStyle.MIUIX -> ArrowPreference(
+            title = title, summary = summary, onClick = onClick,
+            startAction = { MiuixIcon(painterResource(icon), null, Modifier.size(24.dp)) },
+        )
+        DesignStyle.MATERIAL -> ListItem(
+            modifier = Modifier.clickable(role = Role.Button, onClick = onClick),
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            leadingContent = { Icon(painterResource(icon), null) },
+            headlineContent = { AppText(title) },
+            supportingContent = { AppText(summary) },
+            trailingContent = { AppText("管理", color = uiPalette().primary) },
+        )
+    }
+}
+
+@Composable
 internal fun AndroidDataPermissionRow(
     enabled: Boolean,
     shizukuStatus: ShizukuAccess.Status,
@@ -137,10 +163,10 @@ internal fun AndroidDataPermissionRow(
     onOpenDownload: () -> Unit,
 ) {
     val summary = when {
-        enabled && shizukuStatus == ShizukuAccess.Status.GRANTED -> "已收录 $externalCount 项 · 仅文件名不含全文"
+        enabled && shizukuStatus == ShizukuAccess.Status.GRANTED -> "已收录 $externalCount 项 · 可搜文件名和目录名，不含正文"
         enabled && shizukuStatus == ShizukuAccess.Status.NEED_PERMISSION -> "已开启 · 等待 Shizuku / Stellar 授权"
         enabled -> "已开启 · 但 Shizuku / Stellar 未运行"
-        else -> "开启后经 Shizuku / Stellar 特权收录（Android 11+ 隔离区）"
+        else -> "通过 Shizuku / Stellar 单独收录，不受上方索引范围影响"
     }
     val change: (Boolean) -> Unit = { on ->
         when {

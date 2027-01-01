@@ -1,6 +1,10 @@
 package com.masgzy.anything.ui
 
+import android.Manifest
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -52,6 +56,7 @@ import com.masgzy.anything.AppViewModel
 import com.masgzy.anything.StoragePermissions
 import com.masgzy.anything.data.AndroidDataFiles
 import com.masgzy.anything.data.DesignStyle
+import com.masgzy.anything.data.IndexScope
 import com.masgzy.anything.data.ScanPhase
 import com.masgzy.anything.data.SearchCriteria
 import com.masgzy.anything.data.SearchPageState
@@ -80,6 +85,11 @@ fun SearchScreen(
 
     var query by rememberSaveable { mutableStateOf("") }
     var hasAccess by remember { mutableStateOf(StoragePermissions.hasStorageAccess(context)) }
+    val allFilesAccess = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    val legacyStoragePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        hasAccess = StoragePermissions.hasStorageAccess(context)
+        if (hasAccess) viewModel.autoScanIfNeed()
+    }
 
     // 各页签的类别筛选（与底部筛选圆钮双向同步）
     var nameFilter by rememberSaveable { mutableStateOf(FileCategory.ALL) }
@@ -93,8 +103,13 @@ fun SearchScreen(
     val criteria = SearchCriteria(query, tab, settings.searchSort, filter.exts)
     val searchState by viewModel.searchPages.state.collectAsStateWithLifecycle()
     // Pager 会预组合邻页，文件名跳到目录时还会途经正文；只为最终停下的页签发请求。
-    LaunchedEffect(criteria, pagerState.settledPage) {
-        if (pagerState.settledPage == tab.ordinal) viewModel.searchPages.submit(criteria)
+    LaunchedEffect(criteria, pagerState.settledPage, pagerState.isScrollInProgress) {
+        if (pagerState.isScrollInProgress || pagerState.settledPage != tab.ordinal) {
+            viewModel.searchPages.pause()
+        } else viewModel.searchPages.submit(criteria)
+    }
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.searchPages.pause() }
     }
     val active = searchState?.takeIf { it.criteria == criteria }
     // 输入、切页、筛选、排序、刷新后，旧结果上的选择与删除确认不再有效。
@@ -113,7 +128,6 @@ fun SearchScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasAccess = StoragePermissions.hasStorageAccess(context)
-                viewModel.autoScanIfNeed()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -126,6 +140,10 @@ fun SearchScreen(
     var shownSummary by remember { mutableStateOf<Any?>(null) }
     LaunchedEffect(repoState.lastSummary) {
         val s = repoState.lastSummary ?: return@LaunchedEffect
+        if (s.local && !s.cancelled) {
+            stripText = null
+            return@LaunchedEffect
+        }
         // 避免从设置页返回等重组场景重复提示（seq 保证每轮扫描的摘要判等不同）
         if (s == shownSummary) return@LaunchedEffect
         shownSummary = s
@@ -141,9 +159,9 @@ fun SearchScreen(
     }
     LaunchedEffect(repoState.phase) {
         when (repoState.phase) {
-            ScanPhase.UPDATING -> {
+            ScanPhase.UPDATING, ScanPhase.SAF, ScanPhase.SAF_COMMIT -> {
                 delay(600)
-                if (repoState.phase == ScanPhase.UPDATING) stripText = "更新索引中..."
+                if (repoState.phase != ScanPhase.IDLE) stripText = "更新索引中..."
             }
             // alpha22 第二道保险：扫描结束回 IDLE 后，若横条仍残留"更新索引中"
             // （任何未预见的完成事件丢失路径），宽限 1.2s 后强制收起 ——
@@ -200,10 +218,16 @@ fun SearchScreen(
                     // 引擎降级横幅
                     repoState.initError?.let { err -> ErrorBanner(err) }
 
-                    // 权限引导（还原原版首次授权流程）
-                    if (!hasAccess) {
+                    // 仅目录模式通过系统文件夹选择器授予访问权，不需要共享存储权限。
+                    if (!hasAccess && settings.indexScope != IndexScope.DIRS_ONLY) {
                         PermissionCard(
-                            onRequest = onRequestAllFiles,
+                            requiresAllFilesAccess = allFilesAccess,
+                            onRequest = {
+                                if (allFilesAccess) onRequestAllFiles()
+                                else legacyStoragePermission.launch(
+                                    arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                                )
+                            },
                             onAppDetails = { viewModel.openAppDetails() },
                         )
                     }
@@ -217,8 +241,8 @@ fun SearchScreen(
                         exit = fadeOut(tween(220)) + shrinkVertically(tween(240)),
                     ) {
                         IndexStatusStrip(
-                            text = stripText.orEmpty(),
-                            scanning = repoState.phase == ScanPhase.UPDATING,
+                            text = if (repoState.phase == ScanPhase.SAF || repoState.phase == ScanPhase.SAF_COMMIT) repoState.statusText else stripText.orEmpty(),
+                            scanning = repoState.phase != ScanPhase.IDLE && repoState.phase != ScanPhase.FIRST_BUILD,
                         )
                     }
 
@@ -276,7 +300,7 @@ fun SearchScreen(
                     }
                 }
 
-                // 首次建索引全屏遮罩（原版 CreateIndexWidget 文案）
+                // 空索引首次构建时显示全屏进度。
                 AnimatedVisibility(
                     visible = repoState.phase == ScanPhase.FIRST_BUILD,
                     enter = fadeIn(tween(250)),
@@ -316,7 +340,10 @@ fun SearchScreen(
         val message = buildString {
             append(if (targets.size == 1) "确认永久删除以下项目？\n${targets.first()}" else "确认永久删除所选 ${targets.size} 项？")
             if (tab == SearchTab.DIR) append("\n所选目录中的所有文件和子目录也会被删除。")
-            if (protectedCount > 0) append("\n其中 $protectedCount 项位于 Android/data。仅支持通过 Shizuku / Stellar 删除普通文件，可能影响其他应用运行。")
+            if (protectedCount > 0) {
+                append("\n其中 $protectedCount 项位于 Android/data。仅支持删除普通文件，可能影响其他应用运行。")
+                if (!viewModel.usesLegacyAndroidDataAccess) append("需要 Shizuku 或 Stellar 授权。")
+            }
             append("\n此操作无法撤销。")
         }
         SearchDeleteDialog(
@@ -354,7 +381,11 @@ private fun HitListPage(
     val inset = if (mochi) 16.dp else 0.dp
     when {
         query.isBlank() -> EmptyHint(
-            if (tab == SearchTab.CONTENT) "请输入查找关键字" else "请在上方搜索栏中输入搜索内容",
+            when (tab) {
+                SearchTab.NAME -> "输入关键词搜索文件名"
+                SearchTab.CONTENT -> "输入关键词搜索文档正文"
+                SearchTab.DIR -> "输入关键词搜索目录名"
+            },
             Modifier.padding(bottom = bottomPadding),
         )
         state?.failed == true -> Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), Alignment.Center) {
@@ -486,21 +517,21 @@ private fun FirstBuildOverlay(scanned: Long, parsedDocs: Long) {
             SearchProgress(Modifier.fillMaxWidth(), 6.dp)
             Spacer(Modifier.height(28.dp))
             AppText(
-                "首次使用，正在为您建立文件索引",
+                "正在建立本地索引",
                 style = searchTitleStyle(),
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(12.dp))
             AppText(
-                "正在为您建立 office 文档全文索引\n已扫描 $scanned 个文件 · 已解析 $parsedDocs 篇文档",
+                "已扫描 $scanned 个文件 · 已索引 $parsedDocs 篇文档正文",
                 style = searchBodyStyle(),
                 color = uiPalette().onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(20.dp))
             AppText(
-                "所需时间由您设备上的文档个数决定，该过程可能需要持续数分钟\n仅首次启动需要创建索引，请您耐心等候\n请不要切换程序",
+                "耗时取决于文件数量和文档大小。建立后可增量更新。",
                 style = searchCaptionStyle(),
                 color = uiPalette().onSurfaceVariant,
                 textAlign = TextAlign.Center,

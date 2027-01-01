@@ -1,5 +1,5 @@
 name: Upload variant APKs
-description: Upload arm64-v8a and universal APKs under their original filenames, without a ZIP wrapper.
+description: Upload original arm64-v8a and universal APKs plus ZIP copies for anonymous nightly.link downloads.
 inputs:
   directory:
     description: APK output directory for one flavor and build type
@@ -7,6 +7,23 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Name ZIP artifacts
+      id: zip-names
+      shell: bash
+      env:
+        APK_DIRECTORY: ${{ inputs.directory }}
+      run: |
+        set -euo pipefail
+        for abi in arm64-v8a universal; do
+          apks=("$APK_DIRECTORY"/*"$abi"*.apk)
+          if [[ "${#apks[@]}" -ne 1 || ! -s "${apks[0]}" ]]; then
+            echo "::error::Expected one nonempty $abi APK"
+            exit 1
+          fi
+          filename="${apks[0]##*/}"
+          # Artifact names omit .apk; nightly.link adds .zip to these archives.
+          echo "$abi=${filename%.apk}" >> "$GITHUB_OUTPUT"
+        done
     # archive: false accepts exactly one file per upload.
     - uses: actions/upload-artifact@v7
       with:
@@ -16,5 +33,20 @@ runs:
     - uses: actions/upload-artifact@v7
       with:
         archive: false
+        path: ${{ inputs.directory }}/*universal*.apk
+        if-no-files-found: error
+    # nightly.link cannot serve archive:false artifacts, even via an .apk.zip URL.
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.zip-names.outputs.arm64-v8a }}
+        archive: true
+        compression-level: 0
+        path: ${{ inputs.directory }}/*arm64-v8a*.apk
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.zip-names.outputs.universal }}
+        archive: true
+        compression-level: 0
         path: ${{ inputs.directory }}/*universal*.apk
         if-no-files-found: error

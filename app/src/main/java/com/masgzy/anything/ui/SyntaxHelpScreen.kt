@@ -37,7 +37,7 @@ import ui.feice.mochi.theme.MochiTheme
 private data class HelpExample(val command: String, val description: String)
 private data class HelpSection(val title: String, val examples: List<HelpExample> = emptyList(), val notes: List<String> = emptyList())
 
-private const val HELP_OVERVIEW = "搜索页顶部三个页签决定关键词匹配的字段：文件名、Office 文档正文、目录名。下方所有语法在任一页签下都可以使用。"
+private const val HELP_OVERVIEW = "顶部页签决定关键词匹配的内容：文件名、文档正文（支持的 Office、WPS 和 PDF）或目录名。"
 
 // 对应 Rust query/fts 的语法与类型别名。
 private val helpSections = listOf(
@@ -52,10 +52,10 @@ private val helpSections = listOf(
         "目录没有类型：带 type: 的查询不会返回目录条目",
     )),
     HelpSection("文件类别别名", listOf(
-        HelpExample("视频", "视频 / 影片 / video / movie"),
+        HelpExample("视频", "视频 / 影片 / video / movie / movies"),
         HelpExample("音乐", "音乐 / 音频 / music / audio"),
-        HelpExample("图片", "图片 / 照片 / image / photo / pic"),
-        HelpExample("文档", "文档 / doc / document / docs"),
+        HelpExample("图片", "图片 / 照片 / image / photo / photos / pic"),
+        HelpExample("文档", "文档 / doc / docs / document / documents"),
         HelpExample("文件", "文件 / file / files"),
         HelpExample("安装包", "安装包 / apk"),
     )),
@@ -69,7 +69,7 @@ private val helpSections = listOf(
         HelpExample("\"进度 汇报\" dir:Download", "在文件名页查找下载目录下名称含「进度 汇报」的文件"),
     )),
     HelpSection("注意事项", notes = listOf(
-        "type:/dir: 需要搭配关键词使用，底部的类别快筛会进一步缩小结果范围。",
+        "type: 和 dir: 需要搭配关键词。文件名和正文页签的类别快筛可进一步缩小范围。",
         "正文显示「至少 N 项」时，表示已验证 N 项，还有候选未核验。翻页后计数会更新。",
         "每页最多 200 项，全选只选中当前页。",
         "dir:/type: 是用来缩小范围的过滤器；关键词匹配哪个字段仍由当前页签决定。",

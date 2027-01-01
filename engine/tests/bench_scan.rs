@@ -96,7 +96,7 @@ fn bench_walk(roots: &[String], workers: usize) -> Duration {
     };
     let cancel = AtomicBool::new(false);
     let t = Instant::now();
-    let cancelled = anything::walker::traverse(roots, workers, &cancel, &hooks);
+    let cancelled = anything::walker::traverse(roots, workers, &cancel, &hooks, false);
     assert!(!cancelled);
     let d = t.elapsed();
     println!(

@@ -25,8 +25,15 @@ use crate::error::{EngineError, EngineResult};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanOptions {
     pub roots: Vec<String>,
+    /// 监听事件的具体文件/子树。始终保留原始 roots 作为授权边界。
+    pub changes: Option<Vec<String>>,
+    pub exclude_dirs: Vec<String>,
     pub mode: String,
+    /// 单轮扫描的并发上限；旧宿主缺省沿用引擎配置。
+    pub worker_limit: Option<usize>,
     pub keep_saf: bool,
+    /// 宿主确认使用传统共享存储时，不剪枝 Android/data；仍受进程文件权限限制。
+    pub include_android_data: bool,
 }
 
 /// 兼容旧版数组格式的中间反序列化载体。
@@ -35,9 +42,17 @@ struct ScanOptionsLoose {
     #[serde(default)]
     roots: Vec<String>,
     #[serde(default)]
+    changes: Option<Vec<String>>,
+    #[serde(default)]
+    exclude_dirs: Vec<String>,
+    #[serde(default)]
     mode: String,
     #[serde(default)]
+    worker_limit: Option<usize>,
+    #[serde(default)]
     keep_saf: bool,
+    #[serde(default)]
+    include_android_data: bool,
 }
 
 impl ScanOptions {
@@ -50,8 +65,12 @@ impl ScanOptions {
             })?;
             return Ok(ScanOptions {
                 roots,
+                changes: None,
+                exclude_dirs: vec![],
                 mode: "full".to_string(),
+                worker_limit: None,
                 keep_saf: false,
+                include_android_data: false,
             });
         }
         let loose: ScanOptionsLoose = serde_json::from_str(trimmed).map_err(|_| {
@@ -63,10 +82,53 @@ impl ScanOptions {
             // 与 Go 一致：full/incremental 之外一律按 incremental 处理
             "incremental".to_string()
         };
+        let valid = |path: &str| {
+            path.starts_with('/')
+                && !path.contains('\0')
+                && path[1..]
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | ".."))
+        };
+        if loose.exclude_dirs.iter().any(|p| !valid(p)) {
+            return Err(EngineError::new("core: 非法排除路径"));
+        }
+        let mut changes = loose.changes;
+        if let Some(paths) = &mut changes {
+            if mode != "incremental"
+                || paths.is_empty()
+                || paths.len() > 256
+                || loose.roots.iter().any(|p| !valid(p))
+                || paths.iter().any(|p| {
+                    !valid(p)
+                        || !loose
+                            .roots
+                            .iter()
+                            .any(|r| std::path::Path::new(p).starts_with(r))
+                })
+            {
+                return Err(EngineError::new("core: 非法局部扫描范围"));
+            }
+            // 目录移动可能同时收到父目录和内部文件事件，一棵树只扫描一次。
+            paths.sort_by_key(String::len);
+            let mut unique = Vec::<String>::new();
+            for path in paths.drain(..) {
+                if !unique
+                    .iter()
+                    .any(|r| std::path::Path::new(&path).starts_with(r))
+                {
+                    unique.push(path);
+                }
+            }
+            *paths = unique;
+        }
         Ok(ScanOptions {
             roots: loose.roots,
+            changes,
+            exclude_dirs: loose.exclude_dirs,
             mode,
+            worker_limit: loose.worker_limit,
             keep_saf: loose.keep_saf,
+            include_android_data: loose.include_android_data,
         })
     }
 }
@@ -165,6 +227,9 @@ pub struct IngestEntry {
     /// 可选全文（宿主经 ContentResolver 读取并解析的文本）；空表示不进全文库。
     #[serde(default)]
     pub content: String,
+    /// 仅显式请求且引擎再次核实元数据与正文都匹配时，保留原文。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_content: bool,
 }
 
 /// `Engine.replaceExternalEntries(feedJson)` 的入参（Go `core.ExternalFeed` 同款字段）。

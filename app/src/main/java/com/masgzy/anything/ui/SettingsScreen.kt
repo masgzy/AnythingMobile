@@ -71,6 +71,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.masgzy.anything.AppViewModel
 import com.masgzy.anything.BuildConfig
@@ -99,6 +100,7 @@ import ui.feice.mochi.basic.MochiDialog
 import ui.feice.mochi.basic.MochiDialogAction
 import ui.feice.mochi.basic.MochiDialogActionRole
 import ui.feice.mochi.basic.MochiDialogScrollContent
+import ui.feice.mochi.basic.MochiSurface
 import ui.feice.mochi.basic.MochiSwitch
 import ui.feice.mochi.list.MochiListDefaults
 import ui.feice.mochi.list.MochiListIconTile
@@ -116,13 +118,17 @@ private fun DesignStyle.label(): String = when (this) {
     DesignStyle.MOCHI -> "Mochi · 麻薯"
 }
 
+internal enum class AppearanceDialog { DESIGN, THEME }
+
 /** 三种风格共用设置状态和回调，分组、条目与弹层分别使用各自的控件。 */
 @Composable
-fun SettingsScreen(
+internal fun SettingsScreen(
     viewModel: AppViewModel,
     onShowWelcome: () -> Unit,
     onOpenSyntaxHelp: () -> Unit,
     onOpenLog: () -> Unit,
+    onAppearance: (AppearanceDialog) -> Unit,
+    onFrameTest: (() -> Unit)?,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val repoState by viewModel.repo.state.collectAsStateWithLifecycle()
@@ -136,10 +142,10 @@ fun SettingsScreen(
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     // 进入设置页时统计一次特权导出缓存占用
-    LaunchedEffect(Unit) { viewModel.refreshPrivCacheStats() }
+    if (!viewModel.usesLegacyAndroidDataAccess) {
+        LaunchedEffect(Unit) { viewModel.refreshPrivCacheStats() }
+    }
 
-    var showThemeModeDialog by remember { mutableStateOf(false) }
-    var showDesignStyleDialog by remember { mutableStateOf(false) }
     var showPaletteSheet by remember { mutableStateOf(false) }
     var showStyleDialog by remember { mutableStateOf(false) }
     var showSortDialog by remember { mutableStateOf(false) }
@@ -179,13 +185,13 @@ fun SettingsScreen(
                     icon = painterResource(R.drawable.ic_design_style),
                     title = "设计风格",
                     subtitle = designStyleLabel + " · 切换后全应用即时生效",
-                    onClick = { showDesignStyleDialog = true },
+                    onClick = { onAppearance(AppearanceDialog.DESIGN) },
                 )
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_brightness_6),
                     title = "主题模式",
                     subtitle = modeLabel,
-                    onClick = { showThemeModeDialog = true },
+                    onClick = { onAppearance(AppearanceDialog.THEME) },
                 )
                 if (monetAvailable) {
                     SwitchItem(
@@ -229,15 +235,15 @@ fun SettingsScreen(
                 }
                 SwitchItem(
                     icon = painterResource(R.drawable.ic_space_dashboard),
-                    title = "悬浮分页底栏",
-                    subtitle = "可在胶囊上横向拖动切页；关闭后改为通栏导航",
+                    title = "悬浮导航栏",
+                    subtitle = "在搜索、目录和设置之间切换；关闭后使用贴底导航栏",
                     checked = settings.showPaginator,
                     onCheckedChange = { viewModel.setShowPaginator(it) },
                 )
                 SwitchItem(
                     icon = painterResource(R.drawable.ic_lens_blur),
                     title = "液态玻璃底栏",
-                    subtitle = if (settings.showPaginator) "模糊底栏后的内容，加入折射和高光" else "请先开启悬浮分页底栏",
+                    subtitle = if (settings.showPaginator) "模糊底栏后的内容，加入折射和高光" else "请先开启悬浮导航栏",
                     enabled = settings.showPaginator,
                     checked = settings.liquidGlass,
                     onCheckedChange = { viewModel.setLiquidGlass(it) },
@@ -246,7 +252,7 @@ fun SettingsScreen(
                     val required = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
                     SwitchItem(
                         icon = painterResource(R.drawable.ic_contrast),
-                        title = "不使用AGSL",
+                        title = "不使用 AGSL",
                         subtitle = when {
                             required && mochi && Build.VERSION.SDK_INT >= 29 -> "底栏优先使用 OpenGL ES 3，不支持时使用兼容渲染"
                             required -> "Android 13 以下底栏自动使用兼容渲染"
@@ -263,8 +269,8 @@ fun SettingsScreen(
             GroupCard("索引") {
                 SwitchItem(
                     icon = painterResource(R.drawable.ic_sync),
-                    title = "进入应用时自动更新索引",
-                    subtitle = "增量扫描，仅处理有变动的文件",
+                    title = "自动更新本地索引",
+                    subtitle = "进入应用时检查，前台监听最多 512 个目录。未覆盖的变更可手动更新",
                     checked = settings.autoScanOnEnter,
                     onCheckedChange = {
                         viewModel.updateSettings { s -> s.copy(autoScanOnEnter = it) }
@@ -273,7 +279,7 @@ fun SettingsScreen(
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_sync),
                     title = "立即更新索引",
-                    subtitle = if (scanning) repoState.statusText else "增量检查文件变动",
+                    subtitle = if (scanning) repoState.statusText else "检查本地文件和授权目录，尽量复用未改动的文档正文",
                     enabled = !scanning && repoState.ready,
                     onClick = { viewModel.startScan(incremental = true) },
                 )
@@ -281,7 +287,7 @@ fun SettingsScreen(
                     icon = painterResource(R.drawable.ic_restart_alt),
                     title = "重建索引",
                     subtitle = if (scanning) repoState.statusText
-                    else "清空后重新扫描全部文件，耗时较长",
+                    else "按当前范围重新建立索引，不会删除原文件",
                     enabled = !scanning && repoState.ready,
                     onClick = { viewModel.startScan(incremental = false) },
                 )
@@ -290,7 +296,7 @@ fun SettingsScreen(
             }
 
             // ---- 扩展扫描（Shizuku / Stellar）：开关已迁入「目录」页条目 ----
-            GroupCard("特权通道") {
+            if (!viewModel.usesLegacyAndroidDataAccess) GroupCard("特权通道") {
                 PreferenceItem(
                     icon = painterResource(R.drawable.ic_key),
                     title = "Shizuku / Stellar 授权",
@@ -341,9 +347,16 @@ fun SettingsScreen(
             // ---- 其他 ----
             GroupCard("其他") {
                 PreferenceItem(
+                    icon = painterResource(R.drawable.ic_bug_report),
+                    title = "性能测试",
+                    subtitle = "在当前界面测量滚动或切页的帧耗时",
+                    enabled = onFrameTest != null,
+                    onClick = onFrameTest,
+                )
+                PreferenceItem(
                     icon = painterResource(R.drawable.ic_help),
                     title = "搜索语法教程",
-                    subtitle = "type: / dir: / 短语匹配的完整用法",
+                    subtitle = "文件类别、目录筛选与多词匹配规则",
                     onClick = onOpenSyntaxHelp,
                 )
                 PreferenceItem(
@@ -368,16 +381,17 @@ fun SettingsScreen(
                     },
                 )
                 if (BuildConfig.UPDATE_CHECK) {
+                    val ci = BuildConfig.BUILD_TYPE == "ci"
                     PreferenceItem(
                         icon = painterResource(R.drawable.ic_info),
-                        title = "版本",
+                        title = if (ci) "CI 体验版" else "版本",
                         subtitle = when (val us = updateState) {
                             is AppViewModel.UpdateState.Checking -> "正在检查更新…"
                             is AppViewModel.UpdateState.UpToDate ->
-                                "${BuildConfig.VERSION_NAME} · 已是最新版本"
+                                "${BuildConfig.VERSION_NAME} · " + if (ci) "未发现可下载的 CI 新版" else "未发现更新"
                             is AppViewModel.UpdateState.Failed ->
                                 "检查失败：${us.message} · 点击重试"
-                            else -> "${BuildConfig.VERSION_NAME} · GPL-3.0 · 点击检查更新"
+                            else -> "${BuildConfig.VERSION_NAME} · " + if (ci) "点击检查 CI 更新" else "GPL-3.0 · 点击检查更新"
                         },
                         onClick = { viewModel.checkForUpdates(manual = true) },
                         trailing = {
@@ -392,8 +406,8 @@ fun SettingsScreen(
                     SwitchItem(
                         icon = painterResource(R.drawable.ic_system_update_alt),
                         title = "启动时检查更新",
-                        subtitle = "进入应用几秒后向 GitHub 查询新版本，发现更新时提醒；" +
-                            "关闭后仍可在上方手动检查",
+                        subtitle = if (ci) "检查 Android CI 的可下载构建；关闭后仍可手动检查"
+                            else "进入应用几秒后向 GitHub 查询新版本，发现更新时提醒；关闭后仍可在上方手动检查",
                         checked = settings.autoCheckUpdates,
                         onCheckedChange = { v ->
                             viewModel.updateSettings { s -> s.copy(autoCheckUpdates = v) }
@@ -434,34 +448,6 @@ fun SettingsScreen(
                 viewModel.updateSettings { s -> s.copy(logLevel = lv) }
             },
             onDismiss = { showLogLevelDialog = false },
-        )
-    }
-
-    // ---- 设计风格选择 ----
-    if (showDesignStyleDialog) {
-        OptionsDialog(
-            title = "设计风格",
-            options = DesignStyle.entries.map { it to it.label() },
-            selected = settings.designStyle,
-            onSelect = { style -> viewModel.setDesignStyle(style) },
-            onDismiss = { showDesignStyleDialog = false },
-        )
-    }
-
-    // ---- 主题模式选择 ----
-    if (showThemeModeDialog) {
-        OptionsDialog(
-            title = "主题模式",
-            options = listOf(
-                ThemeMode.SYSTEM to "跟随系统",
-                ThemeMode.LIGHT to "浅色",
-                ThemeMode.DARK to "深色",
-            ),
-            selected = settings.themeMode,
-            onSelect = { mode ->
-                viewModel.updateSettings { s -> s.copy(themeMode = mode) }
-            },
-            onDismiss = { showThemeModeDialog = false },
         )
     }
 
@@ -799,6 +785,27 @@ private fun PulseDot() {
     )
 }
 
+@Composable
+internal fun AppearanceOptions(dialog: AppearanceDialog, viewModel: AppViewModel, onDismiss: () -> Unit) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    when (dialog) {
+        AppearanceDialog.DESIGN -> OptionsDialog(
+            title = "设计风格",
+            options = DesignStyle.entries.map { it to it.label() },
+            selected = settings.designStyle,
+            onSelect = viewModel::setDesignStyle,
+            onDismiss = onDismiss,
+        )
+        AppearanceDialog.THEME -> OptionsDialog(
+            title = "主题模式",
+            options = listOf(ThemeMode.SYSTEM to "跟随系统", ThemeMode.LIGHT to "浅色", ThemeMode.DARK to "深色"),
+            selected = settings.themeMode,
+            onSelect = { mode -> viewModel.updateSettings { it.copy(themeMode = mode) } },
+            onDismiss = onDismiss,
+        )
+    }
+}
+
 /** 主题模式、设计风格、调色板等共用；点击条目立即应用，取消或返回不更改。 */
 @Composable
 private fun <T> OptionsDialog(
@@ -809,22 +816,39 @@ private fun <T> OptionsDialog(
     onDismiss: () -> Unit,
 ) {
     if (LocalUiMode.current == DesignStyle.MOCHI) {
+        val rows: @Composable () -> Unit = {
+            options.forEach { (value, label) ->
+                MochiListRow(
+                    title = label, checked = selected == value, selected = selected == value,
+                    role = Role.RadioButton,
+                    onClick = {
+                        onDismiss()
+                        onSelect(value)
+                    },
+                )
+            }
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            // Android 7–9：不要在 Activity 的 DecorView 上临时插入同窗浮层。
+            // 让独立窗口处理焦点、外部点击和返回；内容仍是麻薯原生控件。
+            Dialog(onDismissRequest = onDismiss) {
+                MochiSurface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        AppText(title, Modifier.padding(vertical = 10.dp), style = MochiTheme.textStyles.navTitle)
+                        Column(Modifier.weight(1f, fill = false).selectableGroup().verticalScroll(rememberScrollState())) {
+                            rows()
+                        }
+                        AppTextButton(onDismiss, Modifier.fillMaxWidth()) { AppText("取消") }
+                    }
+                }
+            }
+            return
+        }
         MochiDialog(
             visible = true, title = title, onDismissRequest = onDismiss, dismissOnOutsideTap = true,
             actions = persistentListOf(MochiDialogAction("取消", MochiDialogActionRole.Cancel)),
         ) {
-            MochiDialogScrollContent(Modifier.selectableGroup()) {
-                options.forEach { (value, label) ->
-                    MochiListRow(
-                        title = label, checked = selected == value, selected = selected == value,
-                        role = Role.RadioButton,
-                        onClick = {
-                            onDismiss()
-                            onSelect(value)
-                        },
-                    )
-                }
-            }
+            MochiDialogScrollContent(Modifier.selectableGroup()) { rows() }
         }
         return
     }

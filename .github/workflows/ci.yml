@@ -82,11 +82,19 @@ jobs:
       - name: Build CI APKs
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
-          ./gradlew :app:assembleStandardCi :app:assembleOfflineCi -PcompactCi=true --no-daemon
+          # Only Android CI publishes installable CI builds. Its run number stays the
+          # same on reruns; the emulator workflow has a separate numbering sequence.
+          ./gradlew :app:assembleStandardCi :app:assembleOfflineCi \
+            -PcompactCi=true "-PciRunNumber=$GITHUB_RUN_NUMBER" --no-daemon
           for flavor in standard offline; do
             dir="app/build/outputs/apk/$flavor/ci"
             apks=("$dir"/*.apk)
             test "${#apks[@]}" -eq 2
+            # The upload action also archives these APKs for nightly.link. The app
+            # only prompts for builds with a numbered standard universal ZIP artifact.
+            for abi in arm64-v8a universal; do
+              test -s "$dir"/AnythingMobile-*-ci."$GITHUB_RUN_NUMBER"-"$flavor"-"$abi".apk
+            done
             # 精简的是独立包，不能让通用包缺少 32 位或模拟器引擎。
             entries=$(jar tf "$dir"/*universal*.apk)
             for abi in arm64-v8a armeabi-v7a x86_64; do

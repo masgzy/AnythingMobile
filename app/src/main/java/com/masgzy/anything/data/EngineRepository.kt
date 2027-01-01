@@ -1,17 +1,24 @@
 package com.masgzy.anything.data
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Environment
 import androidx.core.content.FileProvider
+import com.masgzy.anything.StoragePermissions
 import com.masgzy.anything.data.office.LegacyOfficeParser
 import com.masgzy.anything.log.AppLogger
 import com.masgzy.anything.rust.ProgressListener
 import com.masgzy.anything.rust.RustEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +31,20 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+
+@Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+private class EngineMemoryCallbacks(private val handle: Long) : ComponentCallbacks2 {
+    override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+    override fun onTrimMemory(level: Int) {
+        // 含新系统仍会发送的 UI_HIDDEN / BACKGROUND；缓存可随时从索引重建。
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) onLowMemory()
+    }
+
+    override fun onLowMemory() {
+        runCatching { RustEngine.trimMemory(handle) }
+    }
+}
 
 /** UI 层搜索结果条目。 */
 data class UiHit(
@@ -39,7 +60,7 @@ data class UiHit(
 }
 
 /** 索引状态横条状态。 */
-enum class ScanPhase { IDLE, FIRST_BUILD, UPDATING }
+enum class ScanPhase { IDLE, FIRST_BUILD, UPDATING, SAF, SAF_COMMIT }
 
 /** 引擎统计快照（目录页索引状态卡）。 */
 data class IndexStats(
@@ -85,6 +106,8 @@ data class ScanSummary(
     val firstBuild: Boolean,
     val seq: Long = 0L,
     val recovered: Boolean = false,
+    /** 监听事件不弹完成横条、不联动 Shizuku 枚举。 */
+    val local: Boolean = false,
 ) {
     /** 是否发生了实际变化（决定"索引更新完成"提示是否带变化数）。 */
     val changed: Boolean get() = added > 0 || updated > 0 || removed > 0
@@ -122,7 +145,7 @@ class EngineRepository(context: Context) {
         private val engineLock = Any()
 
         /** FFI ABI 版本期望值（与 Rust 侧 ABI_VERSION 对齐）。 */
-        private const val EXPECTED_ABI = 2
+        private const val EXPECTED_ABI = 3
 
         private const val TAG = "AnythingEngine"
 
@@ -130,7 +153,9 @@ class EngineRepository(context: Context) {
             if (sharedHandle != 0L) return sharedHandle
             synchronized(engineLock) {
                 if (sharedHandle != 0L) return sharedHandle
-                val dir = File(context.applicationContext.filesDir, "engine_index").absolutePath
+                val directory = File(context.applicationContext.filesDir, "engine_index")
+                SafStage.clearAbandoned(directory)
+                val dir = directory.absolutePath
                 val handle = runCatching {
                     // 先触发 so 加载 + ABI 校验，再创建引擎
                     val abi = RustEngine.abiVersion()
@@ -145,7 +170,13 @@ class EngineRepository(context: Context) {
                 }.onFailure { t ->
                     android.util.Log.e("AnythingEngine", "Rust 引擎初始化失败", t)
                 }.getOrDefault(0L)
-                if (handle != 0L) sharedHandle = handle
+                if (handle != 0L) {
+                    // 与进程级句柄同寿命，只注册一次，不持有 Activity 或仓库。
+                    sharedHandle = handle
+                    runCatching {
+                        context.applicationContext.registerComponentCallbacks(EngineMemoryCallbacks(handle))
+                    }.onFailure { AppLogger.w(TAG, "无法注册内存回收回调: ${it.message}") }
+                }
                 return sharedHandle
             }
         }
@@ -176,9 +207,20 @@ class EngineRepository(context: Context) {
     @Volatile
     private var summarySeq = 0L
 
+    @Volatile private var localScan = false
+
+    internal fun watchDirectories(): List<String> = runCatching {
+        val dirs = JSONArray(RustEngine.watchDirectories(engine))
+        List(dirs.length()) { dirs.getString(it) }
+    }.getOrDefault(emptyList())
+
     private val listener = object : ProgressListener {
             override fun onProgress(phase: String?, done: Long) {
                 AppLogger.d(TAG, "onProgress phase=$phase done=$done")
+                if (phase == "saf") {
+                    _state.update { it.copy(statusText = "正在保存目录索引… 已处理 $done 项") }
+                    return
+                }
                 // phase="index"：文档解析阶段（大文档解析期间文件计数会停顿，
                 // 单独上报让用户看到进展而非卡住的扫描数）
                 val indexing = phase == "index"
@@ -202,21 +244,24 @@ class EngineRepository(context: Context) {
                     durationMs = o?.optLong("duration_ms") ?: 0,
                     cancelled = o?.optBoolean("cancelled") ?: false,
                     firstBuild = o?.optBoolean("first_build") ?: false,
+                    local = localScan,
                 )
+                localScan = false
+                scanStartedAt = 0L
+                watchdogJob?.cancel()
+                watchdogJob = null
                 _state.value = _state.value.copy(
                     phase = ScanPhase.IDLE,
                     lastSummary = summary.copy(seq = ++summarySeq),
                     statusText = when {
                         summary.cancelled -> "已取消，已索引 ${summary.files} 项"
+                        summary.local -> "本地索引已同步"
                         summary.firstBuild -> "首次索引创建完成，共 ${summary.files} 项"
                         summary.changed ->
                             "索引更新完成：新增 ${summary.added}，更新 ${summary.updated}，移除 ${summary.removed}"
                         else -> "索引已是最新（${summary.files} 项）"
                     },
                 )
-                scanStartedAt = 0L
-                watchdogJob?.cancel()
-                watchdogJob = null
             }
 
             override fun onError(phase: String?, message: String?) {
@@ -262,7 +307,11 @@ class EngineRepository(context: Context) {
      * @param incremental true=增量（只处理变动，进入应用自动触发）；
      *                    false=全量重建（设置页"重建索引"）。
      */
-    fun startScan(roots: Array<String>, incremental: Boolean, keepSaf: Boolean = false): Boolean {
+    fun startScan(
+        roots: Array<String>, incremental: Boolean, keepSaf: Boolean = false, includeAndroidData: Boolean = false,
+        excludedDirs: List<String> = emptyList(), changes: List<String>? = null,
+        local: Boolean = false,
+    ): Boolean {
         val eng = engine
         if (eng == 0L) return false
         if (_state.value.phase != ScanPhase.IDLE) {
@@ -276,24 +325,30 @@ class EngineRepository(context: Context) {
         val opt = JSONObject().apply {
             put("roots", JSONArray(roots.toList()))
             put("mode", if (incremental) "incremental" else "full")
+            put("worker_limit", ScanBudget.current(appContext))
             put("keep_saf", keepSaf)
+            put("include_android_data", includeAndroidData)
+            put("exclude_dirs", JSONArray(excludedDirs))
+            if (changes != null) put("changes", JSONArray(changes))
         }
-        val first = incremental && isIndexEmpty()
+        localScan = local
+        val first = changes == null && incremental && isIndexEmpty()
         _state.value = _state.value.copy(
             phase = if (first) ScanPhase.FIRST_BUILD else ScanPhase.UPDATING,
             scanned = 0,
             docsIndexed = 0,
-            statusText = if (first) "首次使用，正在为您建立文件索引…" else "更新索引中…",
+            statusText = if (first) "正在建立本地索引…" else "更新索引中…",
         )
         val started = runCatching { RustEngine.startScan(eng, opt.toString()) }
             .onFailure {
                 AppLogger.e(TAG, "startScan failed", it)
+                localScan = false
                 _state.value = _state.value.copy(
                     phase = ScanPhase.IDLE,
                     statusText = "扫描启动失败: ${it.message}",
                 )
             }.isSuccess
-        if (started) {
+        if (started && _state.value.phase != ScanPhase.IDLE) {
             scanStartedAt = System.currentTimeMillis()
             startScanWatchdog(first)
         }
@@ -315,7 +370,8 @@ class EngineRepository(context: Context) {
                 delay(4000)
                 val h = engine
                 if (h == 0L) continue
-                if (_state.value.phase == ScanPhase.IDLE) break
+                val phase = _state.value.phase
+                if (phase != ScanPhase.FIRST_BUILD && phase != ScanPhase.UPDATING) break
                 val scanning = runCatching { RustEngine.isScanning(h) }.getOrNull()
                 if (scanning == false) {
                     if (idleSeen) {
@@ -418,6 +474,20 @@ class EngineRepository(context: Context) {
         _state.update { it.copy(statusText = text) }
     }
 
+    internal fun beginSafScan() {
+        _state.update { it.copy(phase = ScanPhase.SAF, scanned = 0L, docsIndexed = 0L, statusText = "正在读取授权目录…") }
+    }
+
+    internal fun reportSafProgress(count: Int) {
+        _state.update { it.copy(scanned = count.toLong(), statusText = "正在同步授权目录…") }
+    }
+
+    internal fun endSafScan() {
+        _state.update {
+            if (it.phase == ScanPhase.SAF || it.phase == ScanPhase.SAF_COMMIT) it.copy(phase = ScanPhase.IDLE) else it
+        }
+    }
+
     // ---- 扩展索引（Shizuku/Stellar 特权通道收录的 Android/data 等） ----
 
     /**
@@ -460,16 +530,17 @@ class EngineRepository(context: Context) {
         }.getOrNull()
     }
 
-    // JNI 本身不可取消。分别限制并发，避免连续输入积压大量正文查询、拖住名称和目录页。
+    // 正文和名称/目录分别限流；取消标志不经这两个调度器，已排队的旧请求不会进 JNI。
     private val contentSearch = Dispatchers.Default.limitedParallelism(1)
     private val nameSearch = Dispatchers.Default.limitedParallelism(1)
+    @Volatile private var cancellableSearchAvailable = true
 
     /** 只返回本次请求的数据，不与任意线程回调的扫描进度共写同一份 UI 状态。 */
     internal suspend fun searchPage(criteria: SearchCriteria, offset: Long): SearchPage? {
         if (!state.first { it.ready || it.initError != null }.ready) return null
         val eng = engine
         val dispatcher = if (criteria.tab == SearchTab.CONTENT) contentSearch else nameSearch
-        return withContext(dispatcher) {
+        return withSearchCancellation(dispatcher) { cancelled ->
             runCatching {
                 val request = JSONObject().apply {
                     put("query", criteria.query)
@@ -480,8 +551,17 @@ class EngineRepository(context: Context) {
                     put("offset", offset)
                     put("limit", SEARCH_PAGE_SIZE)
                 }
-                val json = RustEngine.searchPage(eng, request.toString())
-                if (!isActive) return@withContext null
+                val payload = request.toString()
+                val json = if (cancellableSearchAvailable) {
+                    try {
+                        RustEngine.searchPageCancellable(eng, payload, cancelled)
+                    } catch (_: UnsatisfiedLinkError) {
+                        // 同 ABI 的旧库仍可搜索；JNI 本身不可停，但不发布取消后的结果。
+                        cancellableSearchAvailable = false
+                        if (cancelled.get()) null else RustEngine.searchPage(eng, payload)
+                    }
+                } else if (cancelled.get()) null else RustEngine.searchPage(eng, payload)
+                if (json == null || cancelled.get()) throw CancellationException("search page cancelled")
                 val obj = JSONObject(json)
                 val hits = obj.getJSONArray("hits")
                 SearchPage(
@@ -502,7 +582,10 @@ class EngineRepository(context: Context) {
                     hasMore = obj.getBoolean("has_more"),
                     elapsedMs = obj.getLong("elapsed_ms"),
                 )
-            }.onFailure { AppLogger.e(TAG, "searchPage failed: ${criteria.tab} offset=$offset", it) }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                AppLogger.e(TAG, "searchPage failed: ${criteria.tab} offset=$offset", it)
+            }
                 .getOrNull()
         }
     }
@@ -517,12 +600,24 @@ class EngineRepository(context: Context) {
         return runCatching { JSONObject(resp).optInt("removed", 0) }.getOrDefault(0)
     }
 
-    /** SAF 数组整体重建；混合模式下用 saf 对象只替换虚拟来源。 */
-    fun ingest(entriesJSON: String): Boolean {
+    /** 只传递清单描述；完整正文由引擎从私有暂存文件分批读取。 */
+    suspend fun ingest(entriesJSON: String): Boolean {
         val eng = engine
         if (eng == 0L) return false
-        return runCatching { RustEngine.ingest(eng, entriesJSON) }.isSuccess
+        val previous = state.value.lastSummary?.seq
+        _state.update { it.copy(phase = ScanPhase.SAF_COMMIT, statusText = "正在保存目录索引…") }
+        currentCoroutineContext().ensureActive()
+        // 提交开始后不能中途取消：JNI 同步写入，但完成通知在另一线程，收尾前必须持有写锁。
+        return withContext(NonCancellable) {
+            if (runCatching { RustEngine.ingest(eng, entriesJSON) }.isFailure) return@withContext false
+            kotlinx.coroutines.withTimeoutOrNull(8_000) {
+                state.first { it.lastSummary?.seq != previous }.lastSummary?.cancelled == false
+            } ?: false
+        }
     }
+
+    internal fun canReuseSaf(path: String, name: String, size: Long, mtime: Long): Boolean =
+        runCatching { RustEngine.canReuseSaf(engine, path, name, size, mtime) }.getOrDefault(false)
 
     /** SAF 全文抽取：读字节后转调引擎 extractDoc（落临时文件复用同一套解析分发）。 */
     fun extractDoc(name: String, data: ByteArray): String? {
@@ -598,6 +693,7 @@ class EngineRepository(context: Context) {
 
     /** 特权路径：Android 11+ 对应用隔离的目录（数据目录/OBB）。 */
     private fun isPrivilegedPath(path: String): Boolean {
+        if (StoragePermissions.usesLegacyAndroidDataAccess()) return false
         val base = Environment.getExternalStorageDirectory()?.absolutePath ?: return false
         return path.startsWith("$base/Android/data/") || path.startsWith("$base/Android/obb/")
     }

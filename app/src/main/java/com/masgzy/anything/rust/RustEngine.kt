@@ -1,5 +1,7 @@
 package com.masgzy.anything.rust
 
+import java.util.concurrent.atomic.AtomicBoolean
+
 /**
  * Rust 引擎 JNI 符号契约（alpha20 起为宿主唯一引擎）。
  *
@@ -43,7 +45,7 @@ object RustEngine {
     /** 注册/清除（传 null）宿主解析器（旧版 Office 兜底通道）。 */
     external fun setExternalParser(handle: Long, parser: ExternalParser?)
 
-    /** 异步扫描。增量模式可用 keep_saf 保留物理遍历看不到的 content URI。 */
+    /** 异步扫描。keep_saf 保留物理遍历看不到的 content URI。 */
     external fun startScan(handle: Long, optionsJson: String)
 
     /** 请求取消当前扫描（异步生效）。 */
@@ -51,6 +53,12 @@ object RustEngine {
 
     /** 是否扫描中。 */
     external fun isScanning(handle: Long): Boolean
+
+    /** 释放可重建的搜索结果和分页缓存，不改动索引。 */
+    external fun trimMemory(handle: Long)
+
+    /** 从目录索引提取有限个前台监听候选，不重新遍历文件系统。 */
+    external fun watchDirectories(handle: Long): String
 
     /** 当前统计 JSON（Stats 契约见 engine/src/types.rs）。 */
     external fun stats(handle: Long): String
@@ -61,13 +69,19 @@ object RustEngine {
     /** ABI 2：按页签、筛选和排序请求一页，返回命中及该页签的计数、翻页信息。 */
     external fun searchPage(handle: Long, requestJson: String): String
 
+    /** 分页搜索的可选扩展；返回 null 只表示该请求被取消，不表示空页。 */
+    external fun searchPageCancellable(handle: Long, requestJson: String, cancelled: AtomicBoolean): String?
+
     /** 删除文件后同步移出索引，返回 {"removed":n}。 */
     external fun removePaths(handle: Long, pathsJson: String): String
 
     /** 宿主喂入自行解析的文档正文（POI 兜底通道）。 */
     external fun addDocumentText(handle: Long, path: String, text: String)
 
-    /** 数组整体重建索引，{"saf":[...]} 仅替换 SAF 来源；返回 Stats JSON。 */
+    /** 可选加速：元数据一致、时间有效且已有正文时，允许指定 reuse_content。 */
+    external fun canReuseSaf(handle: Long, path: String, name: String, size: Long, mtime: Long): Boolean
+
+    /** saf_stage 引用引擎私有目录的分批清单；兼容旧数组及 {"saf":[...]}，返回 Stats JSON。 */
     external fun ingest(handle: Long, entriesJson: String): String
 
     /** 内存文档字节抽取正文（SAF/DocumentsProvider 通道）。 */
@@ -84,7 +98,7 @@ object RustEngine {
  * 被引擎吞掉（等价 Go 版 safeCall recover），不会中断扫描。
  */
 interface ProgressListener {
-    /** phase 取值 "scan" | "index"；done 为累计处理的文件数。 */
+    /** phase 取值 "scan" | "index" | "saf"；done 为累计处理的文件数。 */
     fun onProgress(phase: String?, done: Long)
 
     /** 流程结束回调一次，statsJson 为 Stats 结构的 JSON。 */

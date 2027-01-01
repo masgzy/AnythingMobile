@@ -38,13 +38,13 @@ gobind（Go）→ JNI（Rust）迁移后，跨语言协议的形状保持不变�
    Kotlin 契约类 `app/.../rust/RustEngine.kt` 与 Rust 侧
    `jni_bridge.rs` 符号一一对应，任何一侧变更必须双侧同步。
 4. **整数宽度**：时间戳/大小/句柄一律 `Long`。
-5. **panic 严禁跨界**：全部 16 个导出经 `catch_unwind` 包裹，
+5. **panic 严禁跨界**：引擎 JNI 业务调用经 `catch_unwind` 包裹，
    内部 panic 转为 Java `RuntimeException`；Cargo profile 保持 unwind
    （**禁改 panic=abort**）。Rust→宿主回调（ProgressListener /
    ExternalParser）失败时吞掉 Java 异常，绝不向上传播。
 6. **错误传递**：失败抛 `RuntimeException`（gomobile 时代
    `error`→`throws Exception` 的等价物）。
-7. **ABI 版本**：`ABI_VERSION` 常量锁定 JSON 契约与符号表版本，
+7. **ABI 版本**：`ABI_VERSION = 3` 锁定 JSON 契约与符号表版本，
    Kotlin 侧启动时校验（不匹配即拒绝启动，提示重装）。
 
 ### 绑定 API 速查（Kotlin，`RustEngine` object）
@@ -52,16 +52,26 @@ gobind（Go）→ JNI（Rust）迁移后，跨语言协议的形状保持不变�
 | Kotlin | 说明 |
 |--------|------|
 | `RustEngine.abiVersion()` / `engineVersion()` | ABI 校验 / 版本串（设置页展示） |
-| `newEngine(0, dir): Long` | 创建引擎（同步恢复快照，"秒开"） |
+| `newEngine(0, dir): Long` | 名称快照恢复后返回，后台并行准备正文库 |
+| `watchDirectories(h)` / `trimMemory(h)` | 从目录索引选取监听候选 / 释放查询缓存 |
 | `setListener(h, l)` / `setExternalParser(h, p)` | 回调注册（可随时替换） |
 | `startScan(h, json)` / `cancelScan(h)` / `isScanning(h)` | 扫描控制 |
 | `search(h, q, 100)` | 三类命中合并（支持 `type:` `dir:` 语法） |
+| `searchPage(h, json)` | ABI 2：按页签、筛选条件和排序请求一页 |
+| `searchPageCancellable(h, json, cancelled)` | 每个请求独立的 `AtomicBoolean`，取消返回 null，非空页语义 |
 | `removePaths(h, json)` / `addDocumentText(h, p, t)` | 宿主侧变更通道 |
 | `ingest(h, json)` / `extractDoc(h, name, bytes)` | SAF/DocumentsProvider 通道 |
+| `canReuseSaf(h, path, name, size, mtime)` | 可选加速查询，缺少此接口时重新读取文档 |
 | `replaceExternalEntries(h, feedJson)` | Shizuku/Stellar 外部条目全量替换 |
 | `stats(h)` / `close(h)` | 统计 / 释放（进程内通常无需调用） |
 
 ## 3. 数据结构与流程
+
+### 启动与内存
+
+创建引擎时并行打开全文库和恢复 v4 名称快照。文件名、目录分页及缓存清理不等待正文；首次正文读写、混合查询和关闭会等待同一份初始化结果。线程创建失败时同步打开；初始化失败时名称查询仍可用。收到系统内存回收通知时丢弃混合搜索和正文分页缓存，不释放索引。
+
+每次物理扫描前取 CPU 数、Android 低内存/低 RAM 标志、可用内存与系统低内存阈值之差，以及 Android 10 起可用的温控状态。各自算出上限后取最小值，作为 `worker_limit`；引擎再次限制到自身并发范围，解析线程数按遍历线程数的一半向上取整。这是每轮重新采样，不在扫描中途切换线程池。
 
 ### 扫描流程
 
@@ -69,9 +79,9 @@ gobind（Go）→ JNI（Rust）迁移后，跨语言协议的形状保持不变�
 startScan(optionsJson)
   └─ 扫描线程: traverse(roots)
        ├─ 每个 root 列目录，第一层子目录 = 种子
-       ├─ 并发上限 = workers（默认 CPU 核数，≤8）
+       ├─ 并发上限 = min(workers, worker_limit)，1–8
        ├─ walkDir 子树：
-       │    ├─ 目录过滤：.开头 / LOST.DIR / Android/{data,obb}
+       │    ├─ 目录过滤：.开头 / LOST.DIR / Android/obb；非传统存储模式另跳过 Android/data
        │    ├─ 批量入 NameIndex（每目录一次写锁，锁竞争摊薄一个数量级）
        │    └─ 文档（≤20MB）→ 入队解析流水线（独立 worker 池攒批 32 条提交）
        │       变更文档的旧全文删除也在本阶段攒批（单次 commit，alpha26）
@@ -84,12 +94,25 @@ startScan(optionsJson)
 
 - **仅全盘**：roots = 共享存储根（历史默认语义）；
 - **仅目录**：roots = 已授权目录的物理路径；不可映射时走 SAF 注入；
-- **全盘+目录**：全盘扫描之外，「同步索引」对目录清单中不可物理映射的
-  DocumentsProvider 虚拟目录（部分应用的文件提供器只经此暴露内容）
-  逐个 SAF 遍历 + Ingest 注入；Android/data 特权条目（alpha26 自设置页
-  迁入「目录」页）经 Shizuku/Stellar 枚举后走 replaceExternalEntries。
+- **全盘+目录**：物理扫描时用 `keep_saf` 保留虚拟项。手动操作再遍历不可映射的授权树，通过 `saf_stage.merge=true` 仅替换虚拟来源。传统存储模式下 Android/data 随普通扫描收录，受限系统的特权条目经 Shizuku/Stellar 枚举后走 replaceExternalEntries。
+
+自动更新只检查物理路径。紧跟自动扫描的手动增量请求可共用刚成功完成的同范围物理遍历，仍会同步 SAF。手动重建不复用正文。手动增量按 URI、显示名、大小和有效修改时间检查已收录的正文，命中时发送 `reuse_content: true`；引擎在写入前再次验证。提供器缺少时间或正文缺失时重新读取符合条件的文档。单文档最多 20 MiB，流长度与元数据不符时只收录文件名。提供器若在同大小覆盖后未更新时间，可用重建强制重新解析。
+
+### 前台变更与排除目录
+
+`MainActivity` 恢复时按授权、设置和范围配置监听，停止时注销。`FileObserver` 不递归：优先注册原始扫描根，再从现有目录索引选择浅层、同层较新的普通目录，合计最多 512 个，不二次遍历磁盘。1.2 秒窗口合并重复和父子事件；待处理路径超过 128 条就改用常规物理增量。系统静默漏报、未覆盖的目录由下次常规扫描校正。关闭自动更新同时停用监听，不增加后台服务。
+
+局部扫描复用索引写锁，传原始 `roots` 和具体的 `changes`，不重置常规扫描冷却，也不触发 SAF 或扩展表枚举。只清理变更路径及其旧子树的未见项，不把局部成功视为先前中断的全局扫描已完成。`exclude_dirs` 按目录边界剪枝；保存时对排除树仅清理已有物理索引，不读原文件，撤回规则只扫描与当前可读范围的交集。排除不适用于 `content://` 或特权扩展表。
+
+### SAF 分批同步
+
+Kotlin 用缓冲写入将每条元数据和可选正文写到应用私有引擎目录的临时 JSONL 文件。每棵树在开始时记下文件位置；目录失效、清单不完整或超限时截掉该树本轮记录，继续其他来源。取消遍历或所有来源都失败时不提交。完成、异常和取消后尝试清理临时文件，进程异常退出的残留在下次创建引擎前清理。
+
+`ingest` 的 `saf_stage` 包含 `file`（仅 `saf-数字.jsonl`）、`count`、`merge`、`sources`（成功来源）、`preserve`（失败来源）。来源按 `content://…/tree/编码树ID/document` 精确匹配，不按路径前缀猜测。Rust 逐行检查来源和完整性，正文流式送入 Tantivy，内存保留去掉正文的元数据；清单错误时撤销待提交的全文写入，不变更名称表。成功后统一提交正文、更新名称和目录、异步保存快照。成功但为空的目录和移出范围的旧目录会清理；失败来源保留原索引。全文提交与快照落盘不是跨文件事务。
 
 ### 搜索流程
+
+应用使用按页查询。正文候选收集和核验阶段检查请求自己的取消标志；不会把取消显示成空结果。长词查询缓存一组排序候选、核验进度和命中摘要，估算上限 8 MiB。更改关键词、筛选、顺序或索引后不能复用旧的排序结果；扫描期间或超预算时走无缓存路径。以下为兼容旧调用的混合查询流程：
 
 ```
 search(q, limit)
